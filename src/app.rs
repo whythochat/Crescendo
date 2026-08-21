@@ -2,7 +2,7 @@
 
 use crate::audio::AudioPlayer;
 use crate::library::{self, Library, Track};
-use crate::theme::{self, ACCENT, COMPONENT, HOVER, MUTED, SURFACE, TEXT};
+use crate::theme;
 use eframe::CreationContext;
 use egui::{
     vec2, Align2, Color32, ColorImage, CornerRadius, FontId, Id, Pos2, Rect, RichText, Sense,
@@ -18,7 +18,6 @@ const ARTIST_ROW_HEIGHT: f32 = 50.0;
 /// Target album-tile width; the grid fits as many columns of ~this size as it can.
 const TILE_W: f32 = 170.0;
 const ART_BUDGET_PER_FRAME: usize = 8;
-const COVER_BG: Color32 = Color32::from_rgb(0x2E, 0x35, 0x40);
 
 /// (artist, album) — identifies one album.
 type AlbumKey = (String, String);
@@ -164,6 +163,11 @@ pub struct CrescendoApp {
     // Library management window.
     library_window_open: bool,
 
+    // Theme editor window + live-apply tracking.
+    theme_window_open: bool,
+    theme_dirty: bool,
+    last_dark: Option<bool>,
+
     native_menu: Option<crate::menu::NativeMenu>,
 
     scan_rx: Option<Receiver<ScanResult>>,
@@ -176,12 +180,19 @@ fn album_key(t: &Track) -> AlbumKey {
 
 impl CrescendoApp {
     pub fn new(cc: &CreationContext<'_>, initial_folder: Option<PathBuf>) -> Self {
-        theme::apply(&cc.egui_ctx);
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        theme::install_fonts(&cc.egui_ctx);
 
         let lib = Library::load();
         let now_playing = lib.now_playing.clone();
         let lib_show_queue = lib.show_queue;
+        let system_dark = cc
+            .egui_ctx
+            .system_theme()
+            .map(|t| t == egui::Theme::Dark)
+            .unwrap_or(true);
+        let initial_dark = theme::effective_dark(&lib.theme, system_dark);
+        theme::apply(&cc.egui_ctx, &lib.theme, system_dark);
         let (audio, audio_err) = match AudioPlayer::new() {
             Ok(mut a) => {
                 a.set_volume(lib.volume);
@@ -220,6 +231,9 @@ impl CrescendoApp {
             play_progress: 0.0,
             play_counted: false,
             library_window_open: false,
+            theme_window_open: false,
+            theme_dirty: false,
+            last_dark: Some(initial_dark),
             native_menu: crate::menu::NativeMenu::new(&cc.egui_ctx, lib_show_queue),
             scan_rx: None,
             pending_scans: 0,
@@ -682,22 +696,24 @@ impl CrescendoApp {
             .layout(egui::Layout::left_to_right(egui::Align::Center));
         ui.scope_builder(builder, |ui| {
             ui.add_space(78.0); // clear the macOS traffic lights
-            ui.label(RichText::new("Crescendo").strong().size(15.0));
+            // Crescendo hairpin symbol as the wordmark.
+            let (hp_rect, _) = ui.allocate_exact_size(vec2(28.0, 15.0), Sense::hover());
+            paint_hairpin(ui.painter(), hp_rect, theme::accent());
             // On macOS the Options menu lives in the native menu bar instead.
             #[cfg(not(target_os = "macos"))]
             {
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 self.options_menu(ui);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(10.0);
                 if self.pending_scans > 0 {
                     ui.spinner();
-                    ui.label(RichText::new("Scanning…").color(MUTED).size(12.0));
+                    ui.label(RichText::new("Scanning…").color(theme::muted()).size(12.0));
                 } else {
                     ui.label(
                         RichText::new(format!("{} tracks", self.lib.tracks.len()))
-                            .color(MUTED)
+                            .color(theme::muted())
                             .size(12.0),
                     );
                 }
@@ -717,13 +733,13 @@ impl CrescendoApp {
         ui.horizontal(|ui| {
             ui.add_space(8.0);
             let frame = egui::Frame::NONE
-                .fill(Color32::from_rgb(0x15, 0x18, 0x1D))
+                .fill(theme::field())
                 .corner_radius(CornerRadius::same(18))
                 .inner_margin(egui::Margin::symmetric(10, 6));
             frame.show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let (icon_rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                    paint_search_icon(ui.painter(), icon_rect, MUTED);
+                    paint_search_icon(ui.painter(), icon_rect, theme::muted());
                     ui.add_space(8.0);
                     let clear_w = if self.search.is_empty() { 0.0 } else { 26.0 };
                     let te_w = (ui.available_width() - clear_w - 10.0).max(40.0);
@@ -794,6 +810,10 @@ impl CrescendoApp {
                 self.library_window_open = true;
                 ui.close();
             }
+            if ui.button("Theme…").clicked() {
+                self.theme_window_open = true;
+                ui.close();
+            }
             let can_rescan = !self.lib.folders.is_empty() && self.pending_scans == 0;
             if ui
                 .add_enabled(can_rescan, egui::Button::new("Rescan library"))
@@ -841,11 +861,11 @@ impl CrescendoApp {
     fn empty_state(&mut self, ui: &mut egui::Ui) {
         ui.vertical_centered(|ui| {
             ui.add_space(80.0);
-            ui.label(RichText::new("No music yet").size(18.0).color(TEXT));
+            ui.label(RichText::new("No music yet").size(18.0).color(theme::text()));
             ui.add_space(6.0);
             ui.label(
                 RichText::new("Add a folder from the Options menu to build your library.")
-                    .color(MUTED)
+                    .color(theme::muted())
                     .size(13.0),
             );
             ui.add_space(14.0);
@@ -1026,13 +1046,13 @@ impl CrescendoApp {
             ui.add_space(14.0);
             ui.vertical(|ui| {
                 ui.add_space(10.0);
-                ui.label(RichText::new(&album).heading().color(TEXT));
-                ui.label(RichText::new(&artist).size(13.0).color(MUTED));
+                ui.label(RichText::new(&album).heading().color(theme::text()));
+                ui.label(RichText::new(&artist).size(13.0).color(theme::muted()));
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!("{} tracks", tracks.len()))
                         .size(12.0)
-                        .color(MUTED),
+                        .color(theme::muted()),
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -1094,7 +1114,7 @@ impl CrescendoApp {
                 go_back = true;
             }
             ui.add_space(8.0);
-            ui.label(RichText::new(name).heading().color(TEXT));
+            ui.label(RichText::new(name).heading().color(theme::text()));
         });
         ui.add_space(6.0);
         ui.separator();
@@ -1285,7 +1305,7 @@ impl CrescendoApp {
 
     fn stats_menu(&self, ui: &mut egui::Ui) {
         ui.set_min_width(320.0);
-        ui.label(RichText::new("Listening stats").heading().color(TEXT));
+        ui.label(RichText::new("Listening stats").heading().color(theme::text()));
         ui.add_space(4.0);
 
         let total_plays: u32 = self.lib.stats.plays.values().sum();
@@ -1294,29 +1314,29 @@ impl CrescendoApp {
         ui.label(format!("Total plays: {total_plays}   ·   Unique tracks: {unique}"));
 
         ui.separator();
-        ui.label(RichText::new("Albums").strong().color(TEXT));
+        ui.label(RichText::new("Albums").strong().color(theme::text()));
         let (most, least) = self.album_play_extremes();
         match most {
             Some((name, n)) => ui.label(format!("Most: {name} ({n} plays)")),
-            None => ui.label(RichText::new("Most: —").color(MUTED)),
+            None => ui.label(RichText::new("Most: —").color(theme::muted())),
         };
         match least {
             Some((name, n)) => ui.label(format!("Least: {name} ({n} plays)")),
-            None => ui.label(RichText::new("Least: —").color(MUTED)),
+            None => ui.label(RichText::new("Least: —").color(theme::muted())),
         };
 
         ui.separator();
-        ui.label(RichText::new("Top tracks").strong().color(TEXT));
+        ui.label(RichText::new("Top tracks").strong().color(theme::text()));
         let tt = self.top_tracks(5);
         if tt.is_empty() {
-            ui.label(RichText::new("Nothing played yet.").color(MUTED));
+            ui.label(RichText::new("Nothing played yet.").color(theme::muted()));
         }
         for (title, n) in tt {
             ui.label(format!("{title}  —  {n}"));
         }
 
         ui.separator();
-        ui.label(RichText::new("Top artists").strong().color(TEXT));
+        ui.label(RichText::new("Top artists").strong().color(theme::text()));
         for (name, n) in self.top_artists(5) {
             ui.label(format!("{name}  —  {n}"));
         }
@@ -1325,13 +1345,13 @@ impl CrescendoApp {
         ui.label(
             RichText::new(format!("Streak: {} day(s)", self.listening_streak()))
                 .strong()
-                .color(TEXT),
+                .color(theme::text()),
         );
         for (label, secs) in self.last_days(7) {
             ui.label(
                 RichText::new(format!("{label}: {}", fmt_dur_long(secs)))
                     .size(12.0)
-                    .color(MUTED),
+                    .color(theme::muted()),
             );
         }
     }
@@ -1352,16 +1372,16 @@ impl CrescendoApp {
             |vctx, _class| {
                 egui::CentralPanel::default().show(vctx, |ui| {
                     ui.add_space(6.0);
-                    ui.label(RichText::new("Library folders").heading().color(TEXT));
+                    ui.label(RichText::new("Library folders").heading().color(theme::text()));
                     ui.label(
                         RichText::new("Folders scanned into your library.")
-                            .color(MUTED)
+                            .color(theme::muted())
                             .size(12.0),
                     );
                     ui.add_space(10.0);
 
                     if self.lib.folders.is_empty() {
-                        ui.label(RichText::new("No folders yet — add one below.").color(MUTED));
+                        ui.label(RichText::new("No folders yet — add one below.").color(theme::muted()));
                     }
                     for folder in self.lib.folders.clone() {
                         ui.horizontal(|ui| {
@@ -1398,7 +1418,7 @@ impl CrescendoApp {
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(format!("{} tracks indexed", self.lib.tracks.len()))
-                            .color(MUTED)
+                            .color(theme::muted())
                             .size(12.0),
                     );
                 });
@@ -1426,6 +1446,86 @@ impl CrescendoApp {
         }
     }
 
+    // --- Theme editor window ------------------------------------------------
+
+    fn show_theme_window(&mut self, ctx: &egui::Context) {
+        let mut keep_open = true;
+        let mut changed = false;
+        let mut reset = false;
+
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("theme-window"),
+            egui::ViewportBuilder::default()
+                .with_title("Theme")
+                .with_inner_size([540.0, 600.0]),
+            |vctx, _class| {
+                egui::CentralPanel::default().show(vctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Theme").heading().color(theme::text()));
+                        ui.add_space(8.0);
+
+                        ui.horizontal(|ui| {
+                            ui.label("Appearance:");
+                            for (m, label) in [
+                                (library::ThemeMode::Auto, "Auto"),
+                                (library::ThemeMode::Light, "Light"),
+                                (library::ThemeMode::Dark, "Dark"),
+                            ] {
+                                if ui
+                                    .selectable_label(self.lib.theme.mode == m, label)
+                                    .clicked()
+                                {
+                                    self.lib.theme.mode = m;
+                                    changed = true;
+                                }
+                            }
+                            ui.label(
+                                RichText::new("(Auto follows macOS)")
+                                    .size(11.0)
+                                    .color(theme::muted()),
+                            );
+                        });
+
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Light mode").strong().color(theme::text()));
+                        ui.add_space(4.0);
+                        changed |= palette_editor(ui, &mut self.lib.theme.light);
+
+                        ui.add_space(14.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Dark mode").strong().color(theme::text()));
+                        ui.add_space(4.0);
+                        changed |= palette_editor(ui, &mut self.lib.theme.dark);
+
+                        ui.add_space(16.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        if ui.button("Reset to defaults").clicked() {
+                            reset = true;
+                        }
+                    });
+                });
+
+                if vctx.input(|i| i.viewport().close_requested()) {
+                    keep_open = false;
+                }
+            },
+        );
+
+        if reset {
+            self.lib.theme = library::ThemeConfig::default();
+            changed = true;
+        }
+        if changed {
+            self.theme_dirty = true;
+        }
+        if !keep_open {
+            self.theme_window_open = false;
+        }
+    }
+
     // --- UI: queue sidebar --------------------------------------------------
 
     fn queue_sidebar(&mut self, ui: &mut egui::Ui) {
@@ -1437,7 +1537,7 @@ impl CrescendoApp {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(format!("{}", self.lib.queue.len()))
-                        .color(MUTED)
+                        .color(theme::muted())
                         .size(12.0),
                 );
             });
@@ -1451,13 +1551,13 @@ impl CrescendoApp {
         let avail = ui.available_size();
         let (rect, resp) = ui.allocate_exact_size(avail, Sense::hover());
         let hovering = drag_active && resp.contains_pointer();
-        let fill = if hovering { COMPONENT } else { SURFACE };
+        let fill = if hovering { theme::component() } else { theme::surface() };
         ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
         if hovering {
             ui.painter().rect_stroke(
                 rect,
                 CornerRadius::same(8),
-                Stroke::new(2.0, ACCENT),
+                Stroke::new(2.0, theme::accent()),
                 egui::StrokeKind::Inside,
             );
         }
@@ -1473,10 +1573,10 @@ impl CrescendoApp {
                     if self.lib.queue.is_empty() {
                         ui.add_space(16.0);
                         ui.vertical_centered(|ui| {
-                            ui.label(RichText::new("Drag songs here").color(MUTED).size(12.0));
+                            ui.label(RichText::new("Drag songs here").color(theme::muted()).size(12.0));
                             ui.label(
                                 RichText::new("or right-click → Add to Queue")
-                                    .color(MUTED)
+                                    .color(theme::muted())
                                     .size(11.0),
                             );
                         });
@@ -1526,8 +1626,8 @@ impl CrescendoApp {
                         ui.add_space(2.0);
                         ui.vertical(|ui| {
                             ui.add_space(2.0);
-                            ui.label(RichText::new(&track.title).size(13.0).color(TEXT));
-                            ui.label(RichText::new(&track.artist).size(11.0).color(MUTED));
+                            ui.label(RichText::new(&track.title).size(13.0).color(theme::text()));
+                            ui.label(RichText::new(&track.artist).size(11.0).color(theme::muted()));
                             ui.add_space(2.0);
                         });
                     });
@@ -1548,7 +1648,7 @@ impl CrescendoApp {
                         inner.rect.top()
                     };
                     ui.painter()
-                        .hline(inner.rect.x_range(), y, Stroke::new(2.0, ACCENT));
+                        .hline(inner.rect.x_range(), y, Stroke::new(2.0, theme::accent()));
                     if inner.dnd_release_payload::<QueueDrag>().is_some() {
                         let to = if after { i + 1 } else { i };
                         op.set(Some(QueueOp::Move { from, to }));
@@ -1618,7 +1718,7 @@ impl CrescendoApp {
                     Some(t) => {
                         let title = ui.add(
                             egui::Label::new(
-                                RichText::new(&t.title).size(14.0).color(TEXT).strong(),
+                                RichText::new(&t.title).size(14.0).color(theme::text()).strong(),
                             )
                             .sense(Sense::click()),
                         );
@@ -1628,11 +1728,11 @@ impl CrescendoApp {
                         ui.label(
                             RichText::new(format!("{} — {}", t.artist, t.album))
                                 .size(12.0)
-                                .color(MUTED),
+                                .color(theme::muted()),
                         );
                     }
                     None => {
-                        ui.label(RichText::new("Nothing playing").size(14.0).color(MUTED));
+                        ui.label(RichText::new("Nothing playing").size(14.0).color(theme::muted()));
                         ui.label(RichText::new(" ").size(12.0));
                     }
                 }
@@ -1667,7 +1767,7 @@ impl CrescendoApp {
             }
 
             ui.add_space(6.0);
-            ui.label(RichText::new(fmt_time(pos)).size(11.0).color(MUTED).monospace());
+            ui.label(RichText::new(fmt_time(pos)).size(11.0).color(theme::muted()).monospace());
 
             let volume_w = 120.0;
             let time_w = 44.0;
@@ -1696,7 +1796,7 @@ impl CrescendoApp {
             ui.label(
                 RichText::new(fmt_time(duration))
                     .size(11.0)
-                    .color(MUTED)
+                    .color(theme::muted())
                     .monospace(),
             );
 
@@ -1705,7 +1805,11 @@ impl CrescendoApp {
                 let mut v = audio.volume();
                 ui.spacing_mut().slider_width = 80.0;
                 if ui
-                    .add(egui::Slider::new(&mut v, 0.0..=1.0).show_value(false))
+                    .add(
+                        egui::Slider::new(&mut v, 0.0..=1.0)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    )
                     .changed()
                 {
                     audio.set_volume(v);
@@ -1730,6 +1834,7 @@ impl eframe::App for CrescendoApp {
         for action in menu_actions {
             match action {
                 crate::menu::MenuAction::LibraryManagement => self.library_window_open = true,
+                crate::menu::MenuAction::Theme => self.theme_window_open = true,
                 crate::menu::MenuAction::Rescan => self.rescan_all(),
                 crate::menu::MenuAction::ToggleQueue => {
                     self.lib.show_queue = !self.lib.show_queue;
@@ -1743,6 +1848,21 @@ impl eframe::App for CrescendoApp {
         }
         if let Some(m) = &self.native_menu {
             m.sync(self.lib.show_queue);
+        }
+
+        // Re-apply the theme when the OS light/dark flips or the user edited it.
+        let system_dark = ctx
+            .system_theme()
+            .map(|t| t == egui::Theme::Dark)
+            .unwrap_or(true);
+        let dark = theme::effective_dark(&self.lib.theme, system_dark);
+        if self.theme_dirty || self.last_dark != Some(dark) {
+            theme::apply(&ctx, &self.lib.theme, system_dark);
+            self.last_dark = Some(dark);
+            if self.theme_dirty {
+                self.save();
+                self.theme_dirty = false;
+            }
         }
 
         if self.now_playing_view && self.now_playing.is_some() {
@@ -1780,6 +1900,9 @@ impl eframe::App for CrescendoApp {
 
         if self.library_window_open {
             self.show_library_window(&ctx);
+        }
+        if self.theme_window_open {
+            self.show_theme_window(&ctx);
         }
 
         let playing =
@@ -1839,9 +1962,9 @@ fn track_row(
     let painter = ui.painter();
 
     if is_current {
-        painter.rect_filled(rect, CornerRadius::same(8), ACCENT.linear_multiply(0.16));
+        painter.rect_filled(rect, CornerRadius::same(8), theme::accent().linear_multiply(0.16));
     } else if resp.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(8), HOVER);
+        painter.rect_filled(rect, CornerRadius::same(8), theme::hover());
     }
 
     let pad = 10.0;
@@ -1852,7 +1975,7 @@ fn track_row(
     );
     paint_cover(painter, cover_rect, art);
 
-    let title_color = if is_current { ACCENT } else { TEXT };
+    let title_color = if is_current { theme::accent() } else { theme::text() };
     let left = cover_rect.right() + 12.0;
     // Reserve room for the right-aligned duration so text can't overlap it.
     let text_max = (rect.right() - pad - 50.0 - left).max(40.0);
@@ -1870,7 +1993,7 @@ fn track_row(
         egui::pos2(left, rect.bottom() - 25.0),
         &format!("{} — {}", track.artist, track.album),
         FontId::proportional(12.0),
-        MUTED,
+        theme::muted(),
         text_max,
     );
     painter.text(
@@ -1878,7 +2001,7 @@ fn track_row(
         Align2::RIGHT_CENTER,
         fmt_time(track.duration),
         FontId::monospace(12.0),
-        MUTED,
+        theme::muted(),
     );
 
     resp
@@ -1916,7 +2039,7 @@ fn album_tile(
     let painter = ui.painter();
 
     if resp.hovered() {
-        painter.rect_filled(rect.expand(2.0), CornerRadius::same(10), HOVER);
+        painter.rect_filled(rect.expand(2.0), CornerRadius::same(10), theme::hover());
     }
 
     let cover = Rect::from_min_size(
@@ -1932,14 +2055,14 @@ fn album_tile(
         Align2::LEFT_TOP,
         elide(album, title_chars),
         FontId::proportional(13.0),
-        TEXT,
+        theme::text(),
     );
     painter.text(
         egui::pos2(rect.left() + 6.0, cover.bottom() + 26.0),
         Align2::LEFT_TOP,
         elide(artist, title_chars + 2),
         FontId::proportional(11.0),
-        MUTED,
+        theme::muted(),
     );
     resp
 }
@@ -1949,7 +2072,7 @@ fn artist_row(ui: &mut egui::Ui, name: &str, albums: usize, songs: usize) -> egu
         ui.allocate_exact_size(vec2(ui.available_width(), ARTIST_ROW_HEIGHT), Sense::click());
     let painter = ui.painter();
     if resp.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(8), HOVER);
+        painter.rect_filled(rect, CornerRadius::same(8), theme::hover());
     }
     let pad = 12.0;
     painter.text(
@@ -1957,7 +2080,7 @@ fn artist_row(ui: &mut egui::Ui, name: &str, albums: usize, songs: usize) -> egu
         Align2::LEFT_CENTER,
         name,
         FontId::proportional(15.0),
-        TEXT,
+        theme::text(),
     );
     let sub = format!(
         "{} album{} · {} song{}",
@@ -1971,13 +2094,13 @@ fn artist_row(ui: &mut egui::Ui, name: &str, albums: usize, songs: usize) -> egu
         Align2::LEFT_CENTER,
         sub,
         FontId::proportional(11.0),
-        MUTED,
+        theme::muted(),
     );
     resp
 }
 
 fn paint_cover(painter: &egui::Painter, rect: Rect, art: Option<&TextureHandle>) {
-    painter.rect_filled(rect, CornerRadius::same(6), COVER_BG);
+    painter.rect_filled(rect, CornerRadius::same(6), theme::cover());
     match art {
         Some(tex) => {
             painter.image(
@@ -1993,7 +2116,7 @@ fn paint_cover(painter: &egui::Painter, rect: Rect, art: Option<&TextureHandle>)
                 Align2::CENTER_CENTER,
                 "♪",
                 FontId::proportional(rect.height() * 0.4),
-                MUTED,
+                theme::muted(),
             );
         }
     }
@@ -2024,11 +2147,11 @@ fn np_art(ui: &mut egui::Ui, art: Option<&TextureHandle>, track: &Track) {
         let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
         paint_cover(ui.painter(), rect, art);
         ui.add_space(16.0);
-        ui.label(RichText::new(&track.title).heading().color(TEXT));
+        ui.label(RichText::new(&track.title).heading().color(theme::text()));
         ui.label(
             RichText::new(format!("{} — {}", track.artist, track.album))
                 .size(14.0)
-                .color(MUTED),
+                .color(theme::muted()),
         );
     });
 }
@@ -2047,7 +2170,7 @@ fn np_lyrics(ui: &mut egui::Ui, lyrics: &library::Lyrics, pos: f64) {
                         let text = if txt.is_empty() { "♪" } else { txt.as_str() };
                         let mut rt = RichText::new(text)
                             .size(if is { 18.0 } else { 15.0 })
-                            .color(if is { ACCENT } else { MUTED });
+                            .color(if is { theme::accent() } else { theme::muted() });
                         if is {
                             rt = rt.strong();
                         }
@@ -2061,12 +2184,12 @@ fn np_lyrics(ui: &mut egui::Ui, lyrics: &library::Lyrics, pos: f64) {
                 library::Lyrics::Unsynced(lines) => {
                     for l in lines {
                         let text = if l.trim().is_empty() { " " } else { l.as_str() };
-                        ui.label(RichText::new(text).size(15.0).color(TEXT));
+                        ui.label(RichText::new(text).size(15.0).color(theme::text()));
                         ui.add_space(3.0);
                     }
                 }
                 library::Lyrics::None => {
-                    ui.label(RichText::new("No lyrics found").color(MUTED));
+                    ui.label(RichText::new("No lyrics found").color(theme::muted()));
                 }
             }
             ui.add_space(60.0);
@@ -2076,7 +2199,7 @@ fn np_lyrics(ui: &mut egui::Ui, lyrics: &library::Lyrics, pos: f64) {
 /// A drag-handle affordance: two columns of three dots.
 fn paint_grip(painter: &egui::Painter, rect: Rect, hovered: bool) {
     let c = rect.center();
-    let col = if hovered { TEXT } else { MUTED };
+    let col = if hovered { theme::text() } else { theme::muted() };
     let (dx, dy, r) = (3.0, 5.0, 1.5);
     for gx in [-dx, dx] {
         for gy in [-dy, 0.0, dy] {
@@ -2097,7 +2220,7 @@ fn close_button(ui: &mut egui::Ui) -> egui::Response {
     let color = if hovered {
         Color32::from_rgb(0xF0, 0x7A, 0x6A)
     } else {
-        MUTED
+        theme::muted()
     };
     let c = rect.center();
     let r = sz * 0.22;
@@ -2109,7 +2232,7 @@ fn close_button(ui: &mut egui::Ui) -> egui::Response {
 
 fn icon_button(ui: &mut egui::Ui, icon: Icon, size: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(size + 8.0, size + 8.0), Sense::click());
-    let color = if resp.hovered() { ACCENT } else { TEXT };
+    let color = if resp.hovered() { theme::accent() } else { theme::text() };
     let painter = ui.painter();
     let c = rect.center();
     let s = size * 0.5;
@@ -2165,6 +2288,80 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, size: f32) -> egui::Response {
         }
     }
     resp
+}
+
+/// Editor for one palette (four color roles) plus accent-harmony swatches.
+fn palette_editor(ui: &mut egui::Ui, p: &mut library::Palette) -> bool {
+    let mut changed = false;
+    changed |= color_row(ui, "Background", &mut p.bg);
+    changed |= color_row(ui, "Text", &mut p.text);
+    changed |= color_row(ui, "Components", &mut p.component);
+    changed |= color_row(ui, "Accent", &mut p.accent);
+
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Goes with accent →")
+                .size(12.0)
+                .color(theme::muted()),
+        );
+        for sug in harmony(p.accent) {
+            let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(5), Color32::from_rgb(sug[0], sug[1], sug[2]));
+            if resp.hovered() {
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(5),
+                    Stroke::new(2.0, theme::text()),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if resp
+                .on_hover_text("Use as Components color")
+                .clicked()
+            {
+                p.component = sug;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+fn color_row(ui: &mut egui::Ui, label: &str, c: &mut [u8; 3]) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        if ui.color_edit_button_srgb(c).changed() {
+            changed = true;
+        }
+        ui.label(label);
+    });
+    changed
+}
+
+/// Harmonious colors derived from a base by rotating hue: complementary,
+/// two analogous, two triadic.
+fn harmony(base: [u8; 3]) -> Vec<[u8; 3]> {
+    let hsva = egui::epaint::Hsva::from_srgb(base);
+    let rot = |deg: f32| {
+        let mut h = hsva;
+        h.h = (h.h + deg / 360.0).rem_euclid(1.0);
+        h.to_srgb()
+    };
+    vec![rot(180.0), rot(30.0), rot(-30.0), rot(120.0), rot(-120.0)]
+}
+
+/// Draw the crescendo hairpin (an elongated "<" opening to the right).
+fn paint_hairpin(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let tip = egui::pos2(rect.left(), rect.center().y);
+    let top = egui::pos2(rect.right(), rect.top());
+    let bot = egui::pos2(rect.right(), rect.bottom());
+    let stroke = Stroke::new(2.2, color);
+    painter.line_segment([tip, top], stroke);
+    painter.line_segment([tip, bot], stroke);
 }
 
 /// Draw a small magnifier icon (circle + handle) inside `rect`.

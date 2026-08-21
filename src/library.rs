@@ -57,6 +57,67 @@ pub struct Library {
     /// Listening statistics.
     #[serde(default)]
     pub stats: Stats,
+    /// User-customizable colors for light and dark mode.
+    #[serde(default)]
+    pub theme: ThemeConfig,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum ThemeMode {
+    Auto,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Palette {
+    pub bg: [u8; 3],
+    pub text: [u8; 3],
+    pub component: [u8; 3],
+    pub accent: [u8; 3],
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ThemeConfig {
+    #[serde(default)]
+    pub mode: ThemeMode,
+    pub light: Palette,
+    pub dark: Palette,
+}
+
+impl Default for ThemeMode {
+    fn default() -> Self {
+        ThemeMode::Auto
+    }
+}
+
+impl Palette {
+    pub fn dark_default() -> Self {
+        Palette {
+            bg: [0x1D, 0x21, 0x28],
+            text: [0xF4, 0xF2, 0xF2],
+            component: [0x21, 0x5E, 0x61],
+            accent: [0xFF, 0x9E, 0x20],
+        }
+    }
+    pub fn light_default() -> Self {
+        Palette {
+            bg: [0xF4, 0xF2, 0xF2],
+            text: [0x1D, 0x21, 0x28],
+            component: [0x21, 0x5E, 0x61],
+            accent: [0xFF, 0x9E, 0x20],
+        }
+    }
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        ThemeConfig {
+            mode: ThemeMode::Auto,
+            light: Palette::light_default(),
+            dark: Palette::dark_default(),
+        }
+    }
 }
 
 /// Persistent listening statistics.
@@ -94,6 +155,7 @@ impl Default for Library {
             show_queue: true,
             now_playing: None,
             stats: Stats::default(),
+            theme: ThemeConfig::default(),
         }
     }
 }

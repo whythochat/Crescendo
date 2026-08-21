@@ -9,6 +9,7 @@
 #[derive(Clone, Copy)]
 pub enum MenuAction {
     LibraryManagement,
+    Theme,
     Rescan,
     ToggleQueue,
     ClearQueue,
@@ -23,6 +24,7 @@ mod imp {
     pub struct NativeMenu {
         _menu: Menu,
         id_library: MenuId,
+        id_theme: MenuId,
         id_rescan: MenuId,
         id_toggle: MenuId,
         id_clear: MenuId,
@@ -61,6 +63,7 @@ mod imp {
 
             // Options menu — mirrors the in-window Options button.
             let library = MenuItem::new("Library Management…", true, None);
+            let theme = MenuItem::new("Theme…", true, None);
             let rescan = MenuItem::new("Rescan Library", true, None);
             let show_queue_item = CheckMenuItem::new("Show Queue", true, show_queue, None);
             let clear = MenuItem::new("Clear Queue", true, None);
@@ -68,6 +71,7 @@ mod imp {
             options
                 .append_items(&[
                     &library,
+                    &theme,
                     &rescan,
                     &PredefinedMenuItem::separator(),
                     &show_queue_item,
@@ -91,6 +95,7 @@ mod imp {
 
             Some(Self {
                 id_library: library.id().clone(),
+                id_theme: theme.id().clone(),
                 id_rescan: rescan.id().clone(),
                 id_toggle: show_queue_item.id().clone(),
                 id_clear: clear.id().clone(),
@@ -110,6 +115,8 @@ mod imp {
                 .filter_map(|id| {
                     if id == self.id_library {
                         Some(MenuAction::LibraryManagement)
+                    } else if id == self.id_theme {
+                        Some(MenuAction::Theme)
                     } else if id == self.id_rescan {
                         Some(MenuAction::Rescan)
                     } else if id == self.id_toggle {

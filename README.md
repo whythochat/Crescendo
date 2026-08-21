@@ -11,8 +11,11 @@ Windows, and Linux from a single codebase.
 - **All major codecs** — MP3, AAC, ALAC, FLAC, WAV, AIFF, and OGG Vorbis, decoded
   in pure Rust via [Symphonia](https://github.com/pdeljanov/Symphonia). No system
   libraries to install.
-- **Fast, quiet UI** — one window, flat dark theme, bundled Inter font,
-  virtualized track list that stays smooth with tens of thousands of tracks.
+- **Fast, quiet UI** — one window, bundled Roboto Serif font, and a virtualized
+  track list that stays smooth with tens of thousands of tracks.
+- **Customizable theme** — Options → Theme: separate light & dark palettes,
+  a color picker per role, accent-based harmony suggestions, and Auto that
+  follows the OS appearance.
 - **Up Next queue** — a right-side sidebar. Drag songs in from the list, or
   right-click a track → *Play Next* / *Add to Queue*. Reorder queued items by
   dragging, remove with ✕, clear from the Options menu. The queue is persisted.
