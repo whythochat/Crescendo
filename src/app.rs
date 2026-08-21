@@ -164,6 +164,8 @@ pub struct CrescendoApp {
     // Library management window.
     library_window_open: bool,
 
+    native_menu: Option<crate::menu::NativeMenu>,
+
     scan_rx: Option<Receiver<ScanResult>>,
     pending_scans: usize,
 }
@@ -179,6 +181,7 @@ impl CrescendoApp {
 
         let lib = Library::load();
         let now_playing = lib.now_playing.clone();
+        let lib_show_queue = lib.show_queue;
         let (audio, audio_err) = match AudioPlayer::new() {
             Ok(mut a) => {
                 a.set_volume(lib.volume);
@@ -217,6 +220,7 @@ impl CrescendoApp {
             play_progress: 0.0,
             play_counted: false,
             library_window_open: false,
+            native_menu: crate::menu::NativeMenu::new(&cc.egui_ctx, lib_show_queue),
             scan_rx: None,
             pending_scans: 0,
         };
@@ -679,8 +683,12 @@ impl CrescendoApp {
         ui.scope_builder(builder, |ui| {
             ui.add_space(78.0); // clear the macOS traffic lights
             ui.label(RichText::new("Crescendo").strong().size(15.0));
-            ui.add_space(4.0);
-            self.options_menu(ui);
+            // On macOS the Options menu lives in the native menu bar instead.
+            #[cfg(not(target_os = "macos"))]
+            {
+                ui.add_space(4.0);
+                self.options_menu(ui);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(10.0);
                 if self.pending_scans > 0 {
@@ -779,6 +787,7 @@ impl CrescendoApp {
         ui.add_space(6.0);
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn options_menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("Options", |ui| {
             if ui.button("Library management…").clicked() {
@@ -1475,6 +1484,22 @@ impl CrescendoApp {
                     for i in 0..self.lib.queue.len() {
                         self.queue_item(ui, i, &op);
                     }
+
+                    // Auto-scroll while dragging a queue item near the top/bottom edge.
+                    if egui::DragAndDrop::has_payload_of_type::<QueueDrag>(ui.ctx()) {
+                        if let Some(p) = ui.input(|inp| inp.pointer.hover_pos()) {
+                            let clip = ui.clip_rect();
+                            let margin = 46.0;
+                            let speed = 14.0;
+                            if p.y < clip.top() + margin {
+                                ui.scroll_with_delta(vec2(0.0, speed));
+                                ui.ctx().request_repaint();
+                            } else if p.y > clip.bottom() - margin {
+                                ui.scroll_with_delta(vec2(0.0, -speed));
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    }
                 });
         });
 
@@ -1493,14 +1518,22 @@ impl CrescendoApp {
         ui.horizontal(|ui| {
             let inner = ui
                 .dnd_drag_source(id, QueueDrag(i), |ui| {
-                    ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        // Obvious drag handle (grip dots).
+                        let (grip, gresp) =
+                            ui.allocate_exact_size(vec2(22.0, 38.0), Sense::hover());
+                        paint_grip(ui.painter(), grip, gresp.hovered());
                         ui.add_space(2.0);
-                        ui.label(RichText::new(&track.title).size(13.0).color(TEXT));
-                        ui.label(RichText::new(&track.artist).size(11.0).color(MUTED));
-                        ui.add_space(2.0);
+                        ui.vertical(|ui| {
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(&track.title).size(13.0).color(TEXT));
+                            ui.label(RichText::new(&track.artist).size(11.0).color(MUTED));
+                            ui.add_space(2.0);
+                        });
                     });
                 })
-                .response;
+                .response
+                .on_hover_cursor(egui::CursorIcon::Grab);
 
             if let Some(drag) = inner.dnd_hover_payload::<QueueDrag>() {
                 let from = drag.0;
@@ -1691,6 +1724,26 @@ impl eframe::App for CrescendoApp {
         self.poll_scans();
         self.auto_advance();
         self.accrue_stats();
+
+        // Native menu bar (macOS): apply any clicked items, keep it in sync.
+        let menu_actions = self.native_menu.as_ref().map(|m| m.poll()).unwrap_or_default();
+        for action in menu_actions {
+            match action {
+                crate::menu::MenuAction::LibraryManagement => self.library_window_open = true,
+                crate::menu::MenuAction::Rescan => self.rescan_all(),
+                crate::menu::MenuAction::ToggleQueue => {
+                    self.lib.show_queue = !self.lib.show_queue;
+                    self.save();
+                }
+                crate::menu::MenuAction::ClearQueue => {
+                    self.lib.queue.clear();
+                    self.save();
+                }
+            }
+        }
+        if let Some(m) = &self.native_menu {
+            m.sync(self.lib.show_queue);
+        }
 
         if self.now_playing_view && self.now_playing.is_some() {
             // Full-window Now Playing view (list + queue hidden).
@@ -2018,6 +2071,18 @@ fn np_lyrics(ui: &mut egui::Ui, lyrics: &library::Lyrics, pos: f64) {
             }
             ui.add_space(60.0);
         });
+}
+
+/// A drag-handle affordance: two columns of three dots.
+fn paint_grip(painter: &egui::Painter, rect: Rect, hovered: bool) {
+    let c = rect.center();
+    let col = if hovered { TEXT } else { MUTED };
+    let (dx, dy, r) = (3.0, 5.0, 1.5);
+    for gx in [-dx, dx] {
+        for gy in [-dy, 0.0, dy] {
+            painter.circle_filled(egui::pos2(c.x + gx, c.y + gy), r, col);
+        }
+    }
 }
 
 /// A small round remove button that paints a crisp ✕ (no font glyph reliance).

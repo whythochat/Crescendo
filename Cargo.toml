@@ -11,6 +11,7 @@ egui = "0.36"
 egui_extras = { version = "0.36.1", features = ["all_loaders"] }
 image = "0.25.10"
 lofty = "0.25.1"
+muda = "0.19.3"
 rfd = "0.17.2"
 rodio = { version = "0.22.2", default-features = false, features = ["symphonia-all", "playback"] }
 serde = { version = "1.0.229", features = ["derive"] }

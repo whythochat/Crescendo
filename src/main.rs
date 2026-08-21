@@ -4,6 +4,7 @@
 mod app;
 mod audio;
 mod library;
+mod menu;
 mod theme;
 
 use app::CrescendoApp;
