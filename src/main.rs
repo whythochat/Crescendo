@@ -6,6 +6,7 @@ mod audio;
 mod library;
 mod menu;
 mod theme;
+mod viz;
 
 use app::CrescendoApp;
 use std::path::PathBuf;

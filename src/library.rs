@@ -60,6 +60,42 @@ pub struct Library {
     /// User-customizable colors for light and dark mode.
     #[serde(default)]
     pub theme: ThemeConfig,
+    /// 3-band DJ equalizer settings.
+    #[serde(default)]
+    pub eq: EqSettings,
+}
+
+/// 3-band DJ EQ: Low / Mid / High gains in dB, each with a kill switch.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct EqSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub low: f32,
+    #[serde(default)]
+    pub mid: f32,
+    #[serde(default)]
+    pub high: f32,
+    #[serde(default)]
+    pub kill_low: bool,
+    #[serde(default)]
+    pub kill_mid: bool,
+    #[serde(default)]
+    pub kill_high: bool,
+}
+
+impl Default for EqSettings {
+    fn default() -> Self {
+        EqSettings {
+            enabled: false,
+            low: 0.0,
+            mid: 0.0,
+            high: 0.0,
+            kill_low: false,
+            kill_mid: false,
+            kill_high: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -156,6 +192,7 @@ impl Default for Library {
             now_playing: None,
             stats: Stats::default(),
             theme: ThemeConfig::default(),
+            eq: EqSettings::default(),
         }
     }
 }

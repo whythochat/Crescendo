@@ -149,6 +149,8 @@ pub struct CrescendoApp {
     now_playing_view: bool,
     show_lyrics: bool,
     lyrics_cache: HashMap<PathBuf, library::Lyrics>,
+    viz_kind: crate::viz::VizKind,
+    visualizer: crate::viz::Visualizer,
 
     sort: SortKey,
     sort_desc: bool,
@@ -167,6 +169,8 @@ pub struct CrescendoApp {
     theme_window_open: bool,
     theme_dirty: bool,
     last_dark: Option<bool>,
+
+    eq_window_open: bool,
 
     native_menu: Option<crate::menu::NativeMenu>,
 
@@ -223,6 +227,8 @@ impl CrescendoApp {
             now_playing_view: false,
             show_lyrics: true,
             lyrics_cache: HashMap::new(),
+            viz_kind: crate::viz::VizKind::AlbumArt,
+            visualizer: crate::viz::Visualizer::new(),
             sort: SortKey::DateAdded,
             sort_desc: true,
             shuffle: false,
@@ -234,6 +240,7 @@ impl CrescendoApp {
             theme_window_open: false,
             theme_dirty: false,
             last_dark: Some(initial_dark),
+            eq_window_open: false,
             native_menu: crate::menu::NativeMenu::new(&cc.egui_ctx, lib_show_queue),
             scan_rx: None,
             pending_scans: 0,
@@ -814,6 +821,10 @@ impl CrescendoApp {
                 self.theme_window_open = true;
                 ui.close();
             }
+            if ui.button("Equalizer…").clicked() {
+                self.eq_window_open = true;
+                ui.close();
+            }
             let can_rescan = !self.lib.folders.is_empty() && self.pending_scans == 0;
             if ui
                 .add_enabled(can_rescan, egui::Button::new("Rescan library"))
@@ -1174,21 +1185,15 @@ impl CrescendoApp {
                 if ui.selectable_label(self.show_lyrics, "Lyrics").clicked() {
                     self.show_lyrics = !self.show_lyrics;
                 }
-                let (loop_label, loop_active) = match self.repeat {
-                    Repeat::Off => ("Loop: Off", false),
-                    Repeat::All => ("Loop: All", true),
-                    Repeat::One => ("Loop: One", true),
-                };
-                if ui.selectable_label(loop_active, loop_label).clicked() {
-                    self.repeat = match self.repeat {
-                        Repeat::Off => Repeat::All,
-                        Repeat::All => Repeat::One,
-                        Repeat::One => Repeat::Off,
-                    };
-                }
-                if ui.selectable_label(self.shuffle, "Shuffle").clicked() {
-                    self.shuffle = !self.shuffle;
-                }
+                ui.add_space(4.0);
+                ui.menu_button(format!("Visual: {}", self.viz_kind.label()), |ui| {
+                    for k in crate::viz::VizKind::ALL {
+                        if ui.selectable_label(self.viz_kind == k, k.label()).clicked() {
+                            self.viz_kind = k;
+                            ui.close();
+                        }
+                    }
+                });
             });
         });
         ui.add_space(6.0);
@@ -1198,16 +1203,52 @@ impl CrescendoApp {
         let tex = self.cover(ctx, &key, &track.path);
         let lyrics = self.lyrics_for(&track.path);
         let pos = self.audio.as_ref().map(|a| a.position()).unwrap_or(0.0);
+        let analysis = self.audio.as_ref().map(|a| a.analysis()).unwrap_or_default();
+        let dt = ctx.input(|i| i.stable_dt);
         let want_lyrics = self.show_lyrics && !matches!(lyrics, library::Lyrics::None);
 
         if want_lyrics {
             ui.columns(2, |cols| {
-                np_art(&mut cols[0], tex.as_ref(), &track);
+                self.np_visual(&mut cols[0], tex.as_ref(), &track, &analysis, dt);
                 np_lyrics(&mut cols[1], &lyrics, pos);
             });
         } else {
-            np_art(ui, tex.as_ref(), &track);
+            self.np_visual(ui, tex.as_ref(), &track, &analysis, dt);
         }
+    }
+
+    /// Render either the album art or the selected visualizer in the art area,
+    /// with the track title/artist beneath.
+    fn np_visual(
+        &mut self,
+        ui: &mut egui::Ui,
+        tex: Option<&TextureHandle>,
+        track: &Track,
+        analysis: &crate::audio::Analysis,
+        dt: f32,
+    ) {
+        if self.viz_kind == crate::viz::VizKind::AlbumArt {
+            np_art(ui, tex, track);
+            return;
+        }
+        let kind = self.viz_kind;
+        ui.vertical_centered(|ui| {
+            let avail = ui.available_size();
+            let size = avail.x.min((avail.y - 96.0).max(120.0)).clamp(160.0, 560.0);
+            ui.add_space(18.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(10), theme::cover());
+            let clip = ui.painter().with_clip_rect(rect);
+            self.visualizer.render(&clip, rect, analysis, kind, dt, tex);
+            ui.add_space(16.0);
+            ui.label(RichText::new(&track.title).heading().color(theme::text()));
+            ui.label(
+                RichText::new(format!("{} — {}", track.artist, track.album))
+                    .size(14.0)
+                    .color(theme::muted()),
+            );
+        });
     }
 
     // --- Stats --------------------------------------------------------------
@@ -1353,6 +1394,78 @@ impl CrescendoApp {
                     .size(12.0)
                     .color(theme::muted()),
             );
+        }
+    }
+
+    // --- Equalizer window ---------------------------------------------------
+
+    fn show_eq_window(&mut self, ctx: &egui::Context) {
+        let mut keep_open = true;
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("eq-window"),
+            egui::ViewportBuilder::default()
+                .with_title("Equalizer")
+                .with_inner_size([440.0, 320.0]),
+            |vctx, _class| {
+                egui::CentralPanel::default().show(vctx, |ui| {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Equalizer").heading().color(theme::text()));
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                let mut on = self.lib.eq.enabled;
+                                if ui.checkbox(&mut on, "On").changed() {
+                                    self.lib.eq.enabled = on;
+                                }
+                            },
+                        );
+                    });
+                    ui.label(
+                        RichText::new("3-band DJ EQ (Low / Mid / High) with kills")
+                            .size(12.0)
+                            .color(theme::muted()),
+                    );
+                    ui.add_space(12.0);
+
+                    eq_band(ui, "Low", &mut self.lib.eq.low, &mut self.lib.eq.kill_low);
+                    ui.add_space(6.0);
+                    eq_band(ui, "Mid", &mut self.lib.eq.mid, &mut self.lib.eq.kill_mid);
+                    ui.add_space(6.0);
+                    eq_band(ui, "High", &mut self.lib.eq.high, &mut self.lib.eq.kill_high);
+
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Flat").clicked() {
+                            self.lib.eq.low = 0.0;
+                            self.lib.eq.mid = 0.0;
+                            self.lib.eq.high = 0.0;
+                            self.lib.eq.kill_low = false;
+                            self.lib.eq.kill_mid = false;
+                            self.lib.eq.kill_high = false;
+                        }
+                        if ui.button("Bass boost").clicked() {
+                            self.lib.eq.low = 6.0;
+                            self.lib.eq.mid = 0.0;
+                            self.lib.eq.high = 1.0;
+                        }
+                        if ui.button("Vocal").clicked() {
+                            self.lib.eq.low = -2.0;
+                            self.lib.eq.mid = 4.0;
+                            self.lib.eq.high = 1.0;
+                        }
+                    });
+                });
+                if vctx.input(|i| i.viewport().close_requested()) {
+                    keep_open = false;
+                }
+            },
+        );
+        if !keep_open {
+            self.eq_window_open = false;
+            self.save();
         }
     }
 
@@ -1755,6 +1868,12 @@ impl CrescendoApp {
             let is_paused = self.audio.as_ref().map(|a| a.is_paused()).unwrap_or(true);
             let playing = self.now_playing.is_some() && !is_paused;
 
+            if toggle_icon_button(ui, Toggle::Shuffle, self.shuffle, 20.0)
+                .on_hover_text("Shuffle")
+                .clicked()
+            {
+                self.shuffle = !self.shuffle;
+            }
             if icon_button(ui, Icon::Prev, 22.0).clicked() {
                 self.prev_track();
             }
@@ -1764,6 +1883,21 @@ impl CrescendoApp {
             }
             if icon_button(ui, Icon::Next, 22.0).clicked() {
                 self.next_track();
+            }
+            let (loop_kind, loop_hint) = match self.repeat {
+                Repeat::Off => (Toggle::Loop, "Repeat: off"),
+                Repeat::All => (Toggle::Loop, "Repeat: all"),
+                Repeat::One => (Toggle::LoopOne, "Repeat: one"),
+            };
+            if toggle_icon_button(ui, loop_kind, self.repeat != Repeat::Off, 20.0)
+                .on_hover_text(loop_hint)
+                .clicked()
+            {
+                self.repeat = match self.repeat {
+                    Repeat::Off => Repeat::All,
+                    Repeat::All => Repeat::One,
+                    Repeat::One => Repeat::Off,
+                };
             }
 
             ui.add_space(6.0);
@@ -1828,6 +1962,9 @@ impl eframe::App for CrescendoApp {
         self.poll_scans();
         self.auto_advance();
         self.accrue_stats();
+        if let Some(a) = &self.audio {
+            a.apply_eq(&self.lib.eq);
+        }
 
         // Native menu bar (macOS): apply any clicked items, keep it in sync.
         let menu_actions = self.native_menu.as_ref().map(|m| m.poll()).unwrap_or_default();
@@ -1835,6 +1972,7 @@ impl eframe::App for CrescendoApp {
             match action {
                 crate::menu::MenuAction::LibraryManagement => self.library_window_open = true,
                 crate::menu::MenuAction::Theme => self.theme_window_open = true,
+                crate::menu::MenuAction::Equalizer => self.eq_window_open = true,
                 crate::menu::MenuAction::Rescan => self.rescan_all(),
                 crate::menu::MenuAction::ToggleQueue => {
                     self.lib.show_queue = !self.lib.show_queue;
@@ -1863,6 +2001,18 @@ impl eframe::App for CrescendoApp {
                 self.save();
                 self.theme_dirty = false;
             }
+        }
+
+        // Enable the audio-analysis tap only while a visualizer is showing, and
+        // drive it at full frame rate for smooth animation.
+        let viz_active = self.now_playing_view
+            && self.now_playing.is_some()
+            && self.viz_kind != crate::viz::VizKind::AlbumArt;
+        if let Some(a) = &self.audio {
+            a.set_analysis_enabled(viz_active);
+        }
+        if viz_active {
+            ctx.request_repaint();
         }
 
         if self.now_playing_view && self.now_playing.is_some() {
@@ -1903,6 +2053,9 @@ impl eframe::App for CrescendoApp {
         }
         if self.theme_window_open {
             self.show_theme_window(&ctx);
+        }
+        if self.eq_window_open {
+            self.show_eq_window(&ctx);
         }
 
         let playing =
@@ -2230,6 +2383,69 @@ fn close_button(ui: &mut egui::Ui) -> egui::Response {
     resp
 }
 
+#[derive(Clone, Copy)]
+enum Toggle {
+    Shuffle,
+    Loop,
+    LoopOne,
+}
+
+/// Draw two short lines forming an arrowhead at `tip` pointing along `dir`.
+fn arrow_head(painter: &egui::Painter, tip: Pos2, dir: egui::Vec2, len: f32, stroke: Stroke) {
+    let d = dir.normalized();
+    let perp = egui::vec2(-d.y, d.x);
+    let a = tip - d * len + perp * (len * 0.6);
+    let b = tip - d * len - perp * (len * 0.6);
+    painter.line_segment([tip, a], stroke);
+    painter.line_segment([tip, b], stroke);
+}
+
+/// A shuffle/loop toggle drawn as a monochrome icon (accent when active).
+fn toggle_icon_button(ui: &mut egui::Ui, kind: Toggle, active: bool, size: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(size + 10.0, size + 8.0), Sense::click());
+    let color = if active {
+        theme::accent()
+    } else if resp.hovered() {
+        theme::text()
+    } else {
+        theme::muted()
+    };
+    let painter = ui.painter();
+    let c = rect.center();
+    let s = size * 0.5;
+    let stroke = Stroke::new(1.8, color);
+
+    match kind {
+        Toggle::Shuffle => {
+            let x0 = c.x - s * 0.95;
+            let x1 = c.x + s * 0.55;
+            let yt = c.y - s * 0.62;
+            let yb = c.y + s * 0.62;
+            painter.line_segment([egui::pos2(x0, yt), egui::pos2(x1, yb)], stroke);
+            painter.line_segment([egui::pos2(x0, yb), egui::pos2(x1, yt)], stroke);
+            arrow_head(painter, egui::pos2(x1, yb), egui::vec2(x1 - x0, yb - yt), s * 0.5, stroke);
+            arrow_head(painter, egui::pos2(x1, yt), egui::vec2(x1 - x0, yt - yb), s * 0.5, stroke);
+        }
+        Toggle::Loop | Toggle::LoopOne => {
+            let w = s * 1.75;
+            let h = s * 1.2;
+            let lr = Rect::from_center_size(c, vec2(w, h));
+            painter.rect_stroke(
+                lr,
+                CornerRadius::same((h * 0.5) as u8),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            let tip = egui::pos2(c.x + w * 0.2, lr.top());
+            arrow_head(painter, tip, egui::vec2(1.0, 0.0), s * 0.5, stroke);
+            if matches!(kind, Toggle::LoopOne) {
+                painter.text(c, Align2::CENTER_CENTER, "1", FontId::monospace(s), color);
+            }
+        }
+    }
+    resp
+}
+
 fn icon_button(ui: &mut egui::Ui, icon: Icon, size: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(size + 8.0, size + 8.0), Sense::click());
     let color = if resp.hovered() { theme::accent() } else { theme::text() };
@@ -2373,6 +2589,22 @@ fn paint_search_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     let start = center + vec2(r * 0.72, r * 0.72);
     let end = start + vec2(r * 0.85, r * 0.85);
     painter.line_segment([start, end], Stroke::new(1.8, color));
+}
+
+/// One EQ band: a labeled gain slider (dB) plus a kill toggle.
+fn eq_band(ui: &mut egui::Ui, label: &str, gain: &mut f32, kill: &mut bool) {
+    ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        ui.add_sized(
+            [42.0, 20.0],
+            egui::Label::new(RichText::new(label).strong().color(theme::text())),
+        );
+        ui.add(egui::Slider::new(gain, -26.0..=8.0).suffix(" dB").trailing_fill(true));
+        let k = *kill;
+        if ui.selectable_label(k, "Kill").clicked() {
+            *kill = !k;
+        }
+    });
 }
 
 /// Human-friendly long duration, e.g. "3h 5m" or "12m".

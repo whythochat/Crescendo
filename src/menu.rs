@@ -10,6 +10,7 @@
 pub enum MenuAction {
     LibraryManagement,
     Theme,
+    Equalizer,
     Rescan,
     ToggleQueue,
     ClearQueue,
@@ -25,6 +26,7 @@ mod imp {
         _menu: Menu,
         id_library: MenuId,
         id_theme: MenuId,
+        id_eq: MenuId,
         id_rescan: MenuId,
         id_toggle: MenuId,
         id_clear: MenuId,
@@ -64,6 +66,7 @@ mod imp {
             // Options menu — mirrors the in-window Options button.
             let library = MenuItem::new("Library Management…", true, None);
             let theme = MenuItem::new("Theme…", true, None);
+            let eq = MenuItem::new("Equalizer…", true, None);
             let rescan = MenuItem::new("Rescan Library", true, None);
             let show_queue_item = CheckMenuItem::new("Show Queue", true, show_queue, None);
             let clear = MenuItem::new("Clear Queue", true, None);
@@ -72,6 +75,7 @@ mod imp {
                 .append_items(&[
                     &library,
                     &theme,
+                    &eq,
                     &rescan,
                     &PredefinedMenuItem::separator(),
                     &show_queue_item,
@@ -96,6 +100,7 @@ mod imp {
             Some(Self {
                 id_library: library.id().clone(),
                 id_theme: theme.id().clone(),
+                id_eq: eq.id().clone(),
                 id_rescan: rescan.id().clone(),
                 id_toggle: show_queue_item.id().clone(),
                 id_clear: clear.id().clone(),
@@ -117,6 +122,8 @@ mod imp {
                         Some(MenuAction::LibraryManagement)
                     } else if id == self.id_theme {
                         Some(MenuAction::Theme)
+                    } else if id == self.id_eq {
+                        Some(MenuAction::Equalizer)
                     } else if id == self.id_rescan {
                         Some(MenuAction::Rescan)
                     } else if id == self.id_toggle {
