@@ -78,13 +78,14 @@ impl Visualizer {
         a: &Analysis,
         kind: VizKind,
         dt: f32,
+        pos: f64,
         art: Option<&TextureHandle>,
     ) {
         let dt = dt.clamp(0.0, 0.05);
         match kind {
             VizKind::AlbumArt => {}
             VizKind::Bars => self.bars(painter, rect, a),
-            VizKind::Vinyl => self.vinyl(painter, rect, a, dt, art),
+            VizKind::Vinyl => self.vinyl(painter, rect, a, pos, art),
             VizKind::Orbs => self.orbs(painter, rect, a, dt),
             VizKind::Particles => self.particles_viz(painter, rect, a, dt),
         }
@@ -125,13 +126,14 @@ impl Visualizer {
         painter: &Painter,
         rect: Rect,
         a: &Analysis,
-        dt: f32,
+        pos: f64,
         art: Option<&TextureHandle>,
     ) {
         let c = rect.center();
         let radius = rect.width().min(rect.height()) * 0.45;
-        let speed = 1.3 + a.level * 3.0;
-        self.angle += speed * dt;
+        // Rotation tracks playback position (33⅓ RPM ≈ 1.8 s/rev), so scratching
+        // the audio visibly turns the record back and forth.
+        self.angle = (pos * std::f64::consts::TAU / 1.8) as f32;
 
         painter.circle_filled(c, radius, Color32::from_rgb(18, 18, 20));
         let groove = Color32::from_rgba_unmultiplied(255, 255, 255, 10);

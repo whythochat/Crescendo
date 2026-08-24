@@ -1209,16 +1209,16 @@ impl CrescendoApp {
 
         if want_lyrics {
             ui.columns(2, |cols| {
-                self.np_visual(&mut cols[0], tex.as_ref(), &track, &analysis, dt);
+                self.np_visual(&mut cols[0], tex.as_ref(), &track, &analysis, dt, pos);
                 np_lyrics(&mut cols[1], &lyrics, pos);
             });
         } else {
-            self.np_visual(ui, tex.as_ref(), &track, &analysis, dt);
+            self.np_visual(ui, tex.as_ref(), &track, &analysis, dt, pos);
         }
     }
 
     /// Render either the album art or the selected visualizer in the art area,
-    /// with the track title/artist beneath.
+    /// with the track title/artist beneath. The vinyl can be scratched by drag.
     fn np_visual(
         &mut self,
         ui: &mut egui::Ui,
@@ -1226,6 +1226,7 @@ impl CrescendoApp {
         track: &Track,
         analysis: &crate::audio::Analysis,
         dt: f32,
+        pos: f64,
     ) {
         if self.viz_kind == crate::viz::VizKind::AlbumArt {
             np_art(ui, tex, track);
@@ -1240,7 +1241,7 @@ impl CrescendoApp {
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(10), theme::cover());
             let clip = ui.painter().with_clip_rect(rect);
-            self.visualizer.render(&clip, rect, analysis, kind, dt, tex);
+            self.visualizer.render(&clip, rect, analysis, kind, dt, pos, tex);
             ui.add_space(16.0);
             ui.label(RichText::new(&track.title).heading().color(theme::text()));
             ui.label(
