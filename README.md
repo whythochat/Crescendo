@@ -20,7 +20,23 @@ Windows, and Linux from a single codebase.
   right-click a track → *Play Next* / *Add to Queue*. Reorder queued items by
   dragging, remove with ✕, clear from the Options menu. The queue is persisted.
 - **Playback** — double-click to play; play/pause, next/prev, seek, volume,
-  gapless-ready engine, auto-advance (queue first, then the list), album art.
+  shuffle & repeat, auto-advance (queue first, then the list), album art.
+- **Custom in-memory engine** — each track is decoded to PCM and mixed by our own
+  sample-accurate read/DSP loop (resampling done against the output rate), which is
+  what makes scratch and crossfade possible and correct.
+- **Turntable scratch** — in Now Playing, pick the *Spinning vinyl* visualizer and
+  drag the record: spin it backward for reversed audio, hold it still to freeze,
+  release to resume. A real variable-rate read of the audio buffer.
+- **Club crossfade + bass-swap** — Now Playing → *Crossfade* (3–10 s). Tracks fade
+  into each other on auto-advance and Next, with a low-shelf that rolls the bass off
+  the outgoing track and brings it up on the incoming one.
+- **Now Playing view** — large art, time-synced `.lrc` lyrics, and audio
+  visualizers (spectrum bars, spinning vinyl, reactive orbs, beat particles) driven
+  by a live FFT tap.
+- **3-band DJ EQ** — Options → Equalizer: low-shelf / mid-peak / high-shelf with
+  per-band kill switches and presets.
+- **Listening stats** — a title-bar chip opens total time, play counts, top
+  tracks/artists, streak, and a 7-day view.
 - **Search** — filter by title, artist, or album as you type.
 
 ## Controls
@@ -30,7 +46,11 @@ Windows, and Linux from a single codebase.
 | Play a track      | Double-click it                                 |
 | Queue a track     | Drag it into the sidebar, or right-click → menu |
 | Reorder the queue | Drag items within the sidebar                   |
+| Now Playing       | Click the artwork in the transport bar          |
+| Scratch           | Now Playing → *Spinning vinyl*, then drag it    |
+| Crossfade         | Now Playing → *Crossfade* menu                  |
 | Library actions   | **Options** menu (Add Folder, Rescan)           |
+| Theme / EQ        | **Options** → *Theme* / *Equalizer*             |
 | Show/hide queue   | **Options** → *Show queue*                      |
 
 ## Build & run
@@ -74,9 +94,11 @@ The library index and remembered volume are stored per-platform:
 |-----------------|--------------------------------------------------|
 | `src/main.rs`   | Entry point, CLI args, headless `--check`        |
 | `src/app.rs`    | egui app: state, scanning, track list, transport |
-| `src/audio.rs`  | Playback engine (rodio `Player`)                 |
+| `src/audio.rs`  | In-memory PCM engine: decks, scratch, crossfade, EQ, FFT |
 | `src/library.rs`| Track model, folder scan, metadata, persistence  |
-| `src/theme.rs`  | Minimal dark visual theme                        |
+| `src/viz.rs`    | Audio visualizers (bars, vinyl, orbs, particles) |
+| `src/theme.rs`  | Runtime light/dark palette + fonts               |
+| `src/menu.rs`   | Native macOS menu bar (muda)                     |
 
 ## Notes on codecs
 

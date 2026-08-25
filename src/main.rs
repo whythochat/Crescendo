@@ -65,20 +65,14 @@ fn run_check(folder: Option<PathBuf>) -> i32 {
         eprintln!("no audio files found");
         return 1;
     };
-    match audio::AudioPlayer::new() {
-        Ok(mut player) => match player.play_file(&first.path) {
-            Ok(()) => {
-                std::thread::sleep(std::time::Duration::from_millis(400));
-                println!("decode OK: {} (pos {:.2}s)", first.path.display(), player.position());
-                0
-            }
-            Err(e) => {
-                eprintln!("decode FAILED: {e}");
-                1
-            }
-        },
+    // Decode the first track to PCM headlessly (no audio device needed).
+    match audio::decode_check(&first.path) {
+        Ok(dur) => {
+            println!("decode OK: {} ({:.1}s of PCM)", first.path.display(), dur);
+            0
+        }
         Err(e) => {
-            eprintln!("audio init FAILED: {e}");
+            eprintln!("decode FAILED: {e}");
             1
         }
     }

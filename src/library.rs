@@ -63,6 +63,9 @@ pub struct Library {
     /// 3-band DJ equalizer settings.
     #[serde(default)]
     pub eq: EqSettings,
+    /// Crossfade duration in seconds for track transitions; 0 = off (hard cut).
+    #[serde(default)]
+    pub crossfade_secs: f32,
 }
 
 /// 3-band DJ EQ: Low / Mid / High gains in dB, each with a kill switch.
@@ -193,6 +196,7 @@ impl Default for Library {
             stats: Stats::default(),
             theme: ThemeConfig::default(),
             eq: EqSettings::default(),
+            crossfade_secs: 0.0,
         }
     }
 }

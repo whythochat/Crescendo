@@ -41,7 +41,7 @@ the native app menu bar row is clickable (it belongs to the focused app).
 
 Everything is one JSON file (serde): `~/Library/Application Support/Crescendo/library.json`
 (Linux `~/.local/share/...`, Windows `%APPDATA%\Crescendo\data\...`). It stores folders, the track
-index, volume, queue, `show_queue`, `now_playing`, `stats`, `theme`, and `eq`. Missing fields use
+index, volume, queue, `show_queue`, `now_playing`, `stats`, `theme`, `eq`, and `crossfade_secs`. Missing fields use
 `#[serde(default)]`. **Never write test data here** — I once overwrote the user's real scan with
 placeholder tracks; recover by re-registering their folder (`~/Documents/Music`) and rescanning.
 
@@ -52,8 +52,17 @@ placeholder tracks; recover by re-registering their folder (`~/Documents/Music`)
   Now Playing, queue sidebar, transport), the Library/Theme/EQ windows, stats popover, sorting.
 - `library.rs` — `Track`, `Library` (scan/persist), `Stats`, `ThemeConfig`/`Palette`/`ThemeMode`,
   `EqSettings`, `Lyrics` (.lrc + embedded), metadata via `lofty`, artwork extraction.
-- `audio.rs` — `AudioPlayer` over rodio `Player`; `AnalyzedSource` (FFT tap) and `EqSource`
-  (3-band biquad EQ) are pass-through `Source` wrappers in the decode chain.
+- `audio.rs` — **custom in-memory engine**. Each track is decoded fully to interleaved PCM
+  (`Vec<f32>`) and played by a single persistent, infinite `EngineSource` added once to the device
+  mixer (`device.mixer().add(engine)`; cpal pulls the mixer forever, silence when idle). The engine
+  owns the whole read/mix/DSP loop: up to two `Deck`s (front + outgoing) read at a fractional frame
+  head, **resampled against the output rate by us** (step = `rate·src_sr/out_sr`) — never rodio's
+  resampler. Enables **scratch** (variable/negative rate reads of the buffer) and **crossfade +
+  bass-swap** (two decks, per-deck gain + low-shelf ramps). UI↔engine: continuous controls (pause,
+  volume, scratch rate, EQ) via atomics in `Shared`; discrete events carrying big data (Load a decoded
+  track, Seek, Stop) via an mpsc `Command` channel drained once per frame; position + end-of-track
+  published back through atomics. FFT `Analysis` tap + 3-band DJ `Biquad` EQ live inside the engine.
+  `decode_check()` backs `--check` (headless decode, no device).
 - `viz.rs` — `Visualizer` + `VizKind` (AlbumArt/Bars/Vinyl/Orbs/Particles), all painter-drawn.
 - `theme.rs` — runtime palette (thread-local `ACTIVE` `Colors`), `theme::accent()/text()/...`
   accessors, `apply(ctx, &ThemeConfig, system_dark)`, `install_fonts` (Roboto Serif).
@@ -114,26 +123,33 @@ time, plays via the ≥50%/4-min rule, top tracks/artists, most/least album, str
 macOS menu bar** (Options: Library management, Theme, Equalizer, Rescan, Show/Clear queue),
 **customizable theme** (Options→Theme: light+dark palettes, per-role pickers, accent harmony swatches,
 Auto follows OS), **3-band DJ EQ** (Options→Equalizer: biquad low-shelf/mid-peak/high-shelf, kills,
-presets, On toggle), Roboto Serif font, crescendo-hairpin wordmark, volume trailing-fill.
+presets, On toggle), **turntable scratch** (drag the vinyl visualizer), **club crossfade + bass-swap**
+(Now Playing→Crossfade), Roboto Serif font, crescendo-hairpin wordmark, volume trailing-fill.
 
 Palette (default): bg `#1D2128`, text `#F4F2F2`, components `#215E61` (teal), accent `#FF9E20` (orange).
 
 ## Open / pending work
 
-- **Turntable scratch (buffer-based)** — ATTEMPTED and REVERTED (see commit history around `e6682d5`).
-  A `ScratchSource` wrapper in the rodio chain caused a ~2× playback-speed regression via the
-  resampler; couldn't validate without hearing it. The vinyl already spins at 33⅓ RPM from playback
-  position (good foundation). **Correct approach:** a dedicated *in-memory* engine — decode the track to
-  PCM (`Vec<f32>`), own the sample-read/mix/DSP loop, feed rodio one persistent `Source`. Then scratch =
-  variable-rate/reverse read of the buffer; seek the read head on release. Higher risk; user must verify
-  sound. A low-risk fallback the user offered as option 2: drag-to-**scrub** (seek back/forth), no true
-  reversed audio.
-- **Club crossfade + bass-swap** — NOT STARTED. Needs two tracks playing at once (two `Player`s on the
-  same `device.mixer()`, or the in-memory engine) with volume ramps + per-track low-shelf EQ ramp
-  (roll bass off outgoing, bring in on incoming) over an adjustable duration; apply on auto-advance and
-  Next. Toggle lives in the Now Playing menu per the user's spec.
-- Both of the above are the same "custom in-memory engine" investment — doing that engine once enables
-  scratch AND crossfade cleanly.
+- **Custom in-memory engine — DONE** (replaced the rodio `Player`/`Decoder` streaming chain). This is
+  the "do the engine once" investment that unlocked both features below. See the `audio.rs` module-map
+  entry. **Sound quality/correctness is user-verified only** (can't hear here): scratch feel, reverse
+  audio, crossfade smoothness, bass-swap, EQ.
+- **Turntable scratch — DONE.** Drag the spinning-vinyl visualizer (Now Playing → Visual: Spinning
+  vinyl). `app::handle_scratch` maps the pointer's angular velocity around the record to a playback-rate
+  multiplier (one 33⅓ rev ≈ 1.8 s ⇒ natural spin = 1.0×): drag backward → reverse, hold still → freeze.
+  Engine side: `scratch_begin/set_scratch_rate/scratch_end` drive the front deck's read head (advances
+  even while paused), lightly slewed to cut zipper noise. Release resumes normal playback from the head.
+- **Club crossfade + bass-swap — DONE.** Now Playing → **Crossfade** menu (Off / 3 / 6 / 10 s, persisted
+  as `Library.crossfade_secs`). Applies on auto-advance (pre-fired ~crossfade-secs before the end, once
+  per track via `crossfade_fired`) and on the Next button; direct plays (double-click, album, prev) are
+  hard cuts. Engine loads the incoming track into the other deck at gain 0 → 1 while the outgoing ramps
+  1 → 0, with a per-deck low-shelf (`CROSSFADE_BASS_*`) rolling bass off the outgoing and in on the
+  incoming. Position/now-playing switch to the incoming track when the fade starts (DJ-deck behaviour).
+- **Possible follow-ups if the user dislikes the feel:** gains are *linear* (a mid-fade peak can clip →
+  clamped) — switch to equal-power (sin/cos) curves if it sounds dippy/hot; decode is *synchronous* on
+  the calling thread (~0.1–0.5 s UI hitch per track change; audio thread is unaffected so nothing
+  glitches) — move to a background decode thread + the already-present Load `seq` guard if the hitch
+  bothers; scratch rate mapping constant (1.8 s/rev) and slew factor (0.35) are tunable.
 
 ## Conventions
 

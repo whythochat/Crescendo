@@ -152,6 +152,12 @@ pub struct CrescendoApp {
     viz_kind: crate::viz::VizKind,
     visualizer: crate::viz::Visualizer,
 
+    // Turntable scratch: last pointer angle while dragging the vinyl.
+    scratch_prev_angle: Option<f32>,
+    scratching: bool,
+    // A crossfade into the next track has been fired for the current one.
+    crossfade_fired: bool,
+
     sort: SortKey,
     sort_desc: bool,
     shuffle: bool,
@@ -229,6 +235,9 @@ impl CrescendoApp {
             lyrics_cache: HashMap::new(),
             viz_kind: crate::viz::VizKind::AlbumArt,
             visualizer: crate::viz::Visualizer::new(),
+            scratch_prev_angle: None,
+            scratching: false,
+            crossfade_fired: false,
             sort: SortKey::DateAdded,
             sort_desc: true,
             shuffle: false,
@@ -461,10 +470,10 @@ impl CrescendoApp {
 
     // --- playback -----------------------------------------------------------
 
-    fn play_track(&mut self, track: Track, record_history: bool) {
+    fn play_track(&mut self, track: Track, record_history: bool, crossfade: f64) {
         let path = track.path.clone();
         if let Some(audio) = &mut self.audio {
-            match audio.play_file(&path) {
+            match audio.play_file(&path, crossfade) {
                 Ok(()) => {
                     if record_history {
                         if let Some(prev) = self.now_playing.take() {
@@ -479,10 +488,24 @@ impl CrescendoApp {
                     self.seeking = false;
                     self.play_progress = 0.0;
                     self.play_counted = false;
+                    self.crossfade_fired = false;
                 }
                 Err(e) => self.audio_err = Some(e.to_string()),
             }
         }
+    }
+
+    /// Crossfade duration for automatic/Next transitions (0 when disabled).
+    fn xfade(&self) -> f64 {
+        self.lib.crossfade_secs.max(0.0) as f64
+    }
+
+    /// Whether a "next" track exists to advance/crossfade into.
+    fn has_next(&self) -> bool {
+        !self.lib.queue.is_empty()
+            || self.repeat != Repeat::Off
+            || (self.shuffle && !self.filtered.is_empty())
+            || self.library_neighbor(1).is_some()
     }
 
     fn library_neighbor(&self, delta: isize) -> Option<usize> {
@@ -516,30 +539,30 @@ impl CrescendoApp {
         Some(pick)
     }
 
-    fn next_track(&mut self) {
+    fn next_track(&mut self, crossfade: f64) {
         if self.repeat == Repeat::One {
             if let Some(t) = self.now_playing.clone() {
-                self.play_track(t, false);
+                self.play_track(t, false, crossfade);
                 return;
             }
         }
         if !self.lib.queue.is_empty() {
             let t = self.lib.queue.remove(0);
-            self.play_track(t, true);
+            self.play_track(t, true, crossfade);
             self.save();
             return;
         }
         if self.shuffle {
             if let Some(idx) = self.random_filtered() {
-                self.play_track(self.lib.tracks[idx].clone(), true);
+                self.play_track(self.lib.tracks[idx].clone(), true, crossfade);
                 return;
             }
         }
         if let Some(idx) = self.library_neighbor(1) {
-            self.play_track(self.lib.tracks[idx].clone(), true);
+            self.play_track(self.lib.tracks[idx].clone(), true, crossfade);
         } else if self.repeat == Repeat::All {
             if let Some(&idx) = self.filtered.first() {
-                self.play_track(self.lib.tracks[idx].clone(), true);
+                self.play_track(self.lib.tracks[idx].clone(), true, crossfade);
             }
         } else {
             self.stop();
@@ -554,9 +577,9 @@ impl CrescendoApp {
             }
         }
         if let Some(prev) = self.history.pop() {
-            self.play_track(prev, false);
+            self.play_track(prev, false, 0.0);
         } else if let Some(idx) = self.library_neighbor(-1) {
-            self.play_track(self.lib.tracks[idx].clone(), false);
+            self.play_track(self.lib.tracks[idx].clone(), false, 0.0);
         }
     }
 
@@ -579,13 +602,13 @@ impl CrescendoApp {
         // Otherwise nothing is loaded (e.g. a track restored from last session,
         // or a finished track) — load and start something.
         if let Some(track) = self.now_playing.clone() {
-            self.play_track(track, false);
+            self.play_track(track, false, 0.0);
         } else if !self.lib.queue.is_empty() {
             let t = self.lib.queue.remove(0);
-            self.play_track(t, true);
+            self.play_track(t, true, 0.0);
             self.save();
         } else if let Some(&idx) = self.filtered.first() {
-            self.play_track(self.lib.tracks[idx].clone(), true);
+            self.play_track(self.lib.tracks[idx].clone(), true, 0.0);
         }
     }
 
@@ -593,7 +616,7 @@ impl CrescendoApp {
         match action {
             RowAction::PlayNow(idx) => {
                 if let Some(t) = self.lib.tracks.get(idx).cloned() {
-                    self.play_track(t, true);
+                    self.play_track(t, true, 0.0);
                 }
             }
             RowAction::PlayNext(idx) => {
@@ -616,7 +639,7 @@ impl CrescendoApp {
             return;
         };
         if let Some((&first, rest)) = tracks.split_first() {
-            self.play_track(self.lib.tracks[first].clone(), true);
+            self.play_track(self.lib.tracks[first].clone(), true, 0.0);
             for &i in rest {
                 self.lib.queue.push(self.lib.tracks[i].clone());
             }
@@ -635,6 +658,26 @@ impl CrescendoApp {
     }
 
     fn auto_advance(&mut self) {
+        // Club crossfade: start the next track early, so it fades in as the
+        // current one fades out (with a bass-swap). Fires once per track.
+        let xf = self.xfade();
+        if xf > 0.0 && !self.crossfade_fired && self.has_next() {
+            let should = match (&self.audio, &self.now_playing) {
+                (Some(audio), Some(np)) => {
+                    !audio.is_paused()
+                        && !audio.is_empty()
+                        && np.duration > xf + 0.5
+                        && np.duration - audio.position() <= xf
+                }
+                _ => false,
+            };
+            if should {
+                self.crossfade_fired = true;
+                self.next_track(xf);
+                return;
+            }
+        }
+
         let finished = match (&self.audio, &self.now_playing, self.started_at) {
             (Some(audio), Some(_), Some(started)) => {
                 !audio.is_paused()
@@ -644,7 +687,7 @@ impl CrescendoApp {
             _ => false,
         };
         if finished {
-            self.next_track();
+            self.next_track(0.0);
         }
     }
 
@@ -1070,7 +1113,7 @@ impl CrescendoApp {
                     if ui.button("▶  Play").clicked() {
                         do_play = true;
                     }
-                    if ui.button("＋ Queue").clicked() {
+                    if ui.button("+  Queue").clicked() {
                         do_queue = true;
                     }
                 });
@@ -1194,6 +1237,31 @@ impl CrescendoApp {
                         }
                     }
                 });
+                ui.add_space(4.0);
+                // Club crossfade: fade + bass-swap between tracks on auto-advance
+                // and Next. 0 = hard cut.
+                let xf_label = if self.lib.crossfade_secs <= 0.0 {
+                    "Crossfade: off".to_string()
+                } else {
+                    format!("Crossfade: {:.0}s", self.lib.crossfade_secs)
+                };
+                ui.menu_button(xf_label, |ui| {
+                    for secs in [0.0f32, 3.0, 6.0, 10.0] {
+                        let label = if secs <= 0.0 {
+                            "Off".to_string()
+                        } else {
+                            format!("{secs:.0} seconds")
+                        };
+                        if ui
+                            .selectable_label((self.lib.crossfade_secs - secs).abs() < 0.01, label)
+                            .clicked()
+                        {
+                            self.lib.crossfade_secs = secs;
+                            self.save();
+                            ui.close();
+                        }
+                    }
+                });
             });
         });
         ui.add_space(6.0);
@@ -1237,7 +1305,16 @@ impl CrescendoApp {
             let avail = ui.available_size();
             let size = avail.x.min((avail.y - 96.0).max(120.0)).clamp(160.0, 560.0);
             ui.add_space(18.0);
-            let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+            // The spinning vinyl is draggable: dragging it scratches the audio.
+            let sense = if kind == crate::viz::VizKind::Vinyl {
+                Sense::click_and_drag()
+            } else {
+                Sense::hover()
+            };
+            let (rect, resp) = ui.allocate_exact_size(vec2(size, size), sense);
+            if kind == crate::viz::VizKind::Vinyl {
+                self.handle_scratch(ui, &resp, rect, dt);
+            }
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(10), theme::cover());
             let clip = ui.painter().with_clip_rect(rect);
@@ -1250,6 +1327,56 @@ impl CrescendoApp {
                     .color(theme::muted()),
             );
         });
+    }
+
+    /// Translate a drag on the vinyl into a scratch: the pointer's angular
+    /// velocity around the record's center becomes the playback rate (one
+    /// 33⅓ revolution ≈ 1.8 s of audio), so dragging backward reverses it and
+    /// holding it still freezes the sound.
+    fn handle_scratch(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: Rect, dt: f32) {
+        let center = rect.center();
+        let angle_of = |p: Pos2| (p.y - center.y).atan2(p.x - center.x);
+
+        if resp.drag_started() {
+            if let Some(audio) = &self.audio {
+                audio.scratch_begin();
+            }
+            self.scratching = true;
+            self.scratch_prev_angle =
+                ui.input(|i| i.pointer.hover_pos()).map(angle_of);
+        }
+
+        if self.scratching && resp.dragged() {
+            resp.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
+                let a = angle_of(p);
+                if let Some(prev) = self.scratch_prev_angle {
+                    // Shortest signed angular delta this frame.
+                    let mut d = a - prev;
+                    while d > std::f32::consts::PI {
+                        d -= std::f32::consts::TAU;
+                    }
+                    while d < -std::f32::consts::PI {
+                        d += std::f32::consts::TAU;
+                    }
+                    let dt = dt.max(1.0 / 240.0);
+                    // rate = (dθ/dt) / (TAU / 1.8): natural spin speed = 1.0×.
+                    let rate = d * 1.8 / (std::f32::consts::TAU * dt);
+                    if let Some(audio) = &self.audio {
+                        audio.set_scratch_rate(rate);
+                    }
+                }
+                self.scratch_prev_angle = Some(a);
+            }
+        }
+
+        if self.scratching && !resp.dragged() {
+            if let Some(audio) = &self.audio {
+                audio.scratch_end();
+            }
+            self.scratching = false;
+            self.scratch_prev_angle = None;
+        }
     }
 
     // --- Stats --------------------------------------------------------------
@@ -1883,7 +2010,7 @@ impl CrescendoApp {
                 self.toggle_pause();
             }
             if icon_button(ui, Icon::Next, 22.0).clicked() {
-                self.next_track();
+                self.next_track(self.xfade());
             }
             let (loop_kind, loop_hint) = match self.repeat {
                 Repeat::Off => (Toggle::Loop, "Repeat: off"),
