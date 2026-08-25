@@ -828,8 +828,17 @@ impl CrescendoApp {
             .layout(egui::Layout::left_to_right(egui::Align::Center));
         ui.scope_builder(builder, |ui| {
             ui.add_space(78.0); // clear the macOS traffic lights
-            // Crescendo hairpin symbol as the wordmark.
-            let (hp_rect, _) = ui.allocate_exact_size(vec2(28.0, 15.0), Sense::hover());
+            // Crescendo hairpin wordmark, stretched to span the title bar —
+            // leave room on the right for the stats chip + track count (and, off
+            // macOS, the in-window Options menu that follows the mark).
+            #[allow(unused_mut)]
+            let mut reserved_left = 0.0f32;
+            #[cfg(not(target_os = "macos"))]
+            {
+                reserved_left = 82.0;
+            }
+            let hp_w = (ui.available_width() - 234.0 - reserved_left).max(60.0);
+            let (hp_rect, _) = ui.allocate_exact_size(vec2(hp_w, 20.0), Sense::hover());
             paint_hairpin(ui.painter(), hp_rect, theme::accent());
             // On macOS the Options menu lives in the native menu bar instead.
             #[cfg(not(target_os = "macos"))]
