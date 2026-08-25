@@ -5,11 +5,12 @@ mod app;
 mod audio;
 mod library;
 mod menu;
+mod separate;
 mod theme;
 mod viz;
 
 use app::CrescendoApp;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -18,6 +19,15 @@ fn main() -> eframe::Result<()> {
     // decodes the first track, then exits. No window. Useful for CI / sanity.
     if args.get(1).map(|s| s.as_str()) == Some("--check") {
         std::process::exit(run_check(args.get(2).map(PathBuf::from)));
+    }
+
+    // `crescendo --separate <in> [out.wav]` runs AI vocal removal on one
+    // file, writes the instrumental WAV, and prints a vocal-band energy check.
+    if args.get(1).map(|s| s.as_str()) == Some("--separate") {
+        std::process::exit(run_separate(
+            args.get(2).map(PathBuf::from),
+            args.get(3).map(PathBuf::from),
+        ));
     }
 
     // Optional: `crescendo /path/to/music` scans that folder on startup,
@@ -46,6 +56,108 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(CrescendoApp::new(cc, initial_folder)))),
     )
+}
+
+fn run_separate(input: Option<PathBuf>, output: Option<PathBuf>) -> i32 {
+    let Some(input) = input.filter(|p| p.is_file()) else {
+        eprintln!("usage: crescendo --separate <in-audio> [out.wav]");
+        return 2;
+    };
+    let out = output.unwrap_or_else(|| input.with_extension("instrumental.wav"));
+
+    // Decode + resample to the model's 44.1 kHz stereo.
+    let (samples, ch, rate) = match audio::decode_pcm(&input) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("decode failed: {e}");
+            return 1;
+        }
+    };
+    let stereo = separate::to_model_stereo(&samples, ch, rate);
+    println!(
+        "decoded {} ({ch}ch @ {rate:.0} Hz) → {:.1}s @ 44.1k",
+        input.display(),
+        (stereo.len() / 2) as f64 / separate::MODEL_SR as f64
+    );
+
+    // Ensure model, then separate.
+    let model = match separate::ensure_model(|d, t| {
+        if t > 0 {
+            eprint!("\rdownloading model {:>3}%", d * 100 / t);
+        }
+    }) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("model: {e}");
+            return 1;
+        }
+    };
+    let mut sep = match separate::Separator::load(&model) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("model load: {e}");
+            return 1;
+        }
+    };
+
+    let t0 = std::time::Instant::now();
+    let instrumental = match sep.separate(&stereo, |p| eprint!("\rseparating {:>3}%", (p * 100.0) as u32)) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("\nseparation failed: {e}");
+            return 1;
+        }
+    };
+    eprintln!("\rseparated in {:.1}s          ", t0.elapsed().as_secs_f64());
+
+    // Sanity metrics: original vs instrumental vs estimated vocals (orig-inst).
+    let rms = |v: &[f32]| (v.iter().map(|x| (x * x) as f64).sum::<f64>() / v.len().max(1) as f64).sqrt();
+    let vocals: Vec<f32> = stereo
+        .iter()
+        .zip(&instrumental)
+        .map(|(o, i)| o - i)
+        .collect();
+    println!(
+        "RMS  original {:.4}  instrumental {:.4}  vocals(orig-inst) {:.4}",
+        rms(&stereo),
+        rms(&instrumental),
+        rms(&vocals)
+    );
+
+    if let Err(e) = write_wav_stereo(&out, &instrumental, separate::MODEL_SR as u32) {
+        eprintln!("write {}: {e}", out.display());
+        return 1;
+    }
+    let voc_path = out.with_extension("vocals.wav");
+    let _ = write_wav_stereo(&voc_path, &vocals, separate::MODEL_SR as u32);
+    println!("wrote {}\n      {}", out.display(), voc_path.display());
+    0
+}
+
+/// Minimal 16-bit PCM stereo WAV writer.
+fn write_wav_stereo(path: &Path, interleaved: &[f32], sr: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    let n = interleaved.len();
+    let data_bytes = (n * 2) as u32; // 2 bytes/sample
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    f.write_all(b"RIFF")?;
+    f.write_all(&(36 + data_bytes).to_le_bytes())?;
+    f.write_all(b"WAVE")?;
+    f.write_all(b"fmt ")?;
+    f.write_all(&16u32.to_le_bytes())?; // PCM chunk size
+    f.write_all(&1u16.to_le_bytes())?; // PCM
+    f.write_all(&2u16.to_le_bytes())?; // stereo
+    f.write_all(&sr.to_le_bytes())?;
+    f.write_all(&(sr * 4).to_le_bytes())?; // byte rate = sr * ch * bytes
+    f.write_all(&4u16.to_le_bytes())?; // block align = ch * bytes
+    f.write_all(&16u16.to_le_bytes())?; // bits/sample
+    f.write_all(b"data")?;
+    f.write_all(&data_bytes.to_le_bytes())?;
+    for &s in interleaved {
+        let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+        f.write_all(&v.to_le_bytes())?;
+    }
+    f.flush()
 }
 
 fn run_check(folder: Option<PathBuf>) -> i32 {

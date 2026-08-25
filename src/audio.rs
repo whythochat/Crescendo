@@ -81,6 +81,15 @@ enum Command {
         src_rate: f64,
         crossfade: f64,
     },
+    /// Load a provided PCM buffer (a swap to/from an AI-separated stem),
+    /// starting at `at_secs` and preserving the play/pause state.
+    LoadPcm {
+        seq: u64,
+        samples: Arc<Vec<f32>>,
+        channels: usize,
+        src_rate: f64,
+        at_secs: f64,
+    },
     /// Seek the front deck to `secs`.
     Seek(f64),
     /// Clear all decks (idle).
@@ -272,10 +281,25 @@ impl AudioPlayer {
             .store(1.0f32.to_bits(), Ordering::Relaxed);
         self.shared.scratch.store(false, Ordering::Relaxed);
     }
+
+    /// Play a provided in-memory PCM buffer (interleaved), starting at `at_secs`,
+    /// preserving the current play/pause state. Used to swap between the original
+    /// track and the AI-separated stems seamlessly at the current position.
+    pub fn play_pcm(&mut self, samples: Arc<Vec<f32>>, channels: usize, src_rate: f64, at_secs: f64) {
+        self.seq += 1;
+        let _ = self.cmd_tx.send(Command::LoadPcm {
+            seq: self.seq,
+            samples,
+            channels,
+            src_rate,
+            at_secs: at_secs.max(0.0),
+        });
+        self.shared.finished.store(false, Ordering::Relaxed);
+    }
 }
 
 /// Decode an audio file fully to interleaved f32 PCM.
-fn decode_pcm(path: &Path) -> Result<(Arc<Vec<f32>>, usize, f64)> {
+pub(crate) fn decode_pcm(path: &Path) -> Result<(Arc<Vec<f32>>, usize, f64)> {
     let file = File::open(path)?;
     let byte_len = file.metadata()?.len();
     let decoder = Decoder::builder()
@@ -645,6 +669,25 @@ impl EngineSource {
                     self.shared.has_source.store(true, Ordering::Relaxed);
                     self.shared.finished.store(false, Ordering::Relaxed);
                 }
+                Command::LoadPcm {
+                    seq,
+                    samples,
+                    channels,
+                    src_rate,
+                    at_secs,
+                } => {
+                    if seq < self.shared.applied_seq.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    self.shared.applied_seq.store(seq, Ordering::Relaxed);
+                    let mut deck = Deck::new(samples, channels, src_rate);
+                    deck.pos = (at_secs * src_rate).clamp(0.0, deck.frames.max(0.0));
+                    self.decks = [None, None];
+                    self.front = 0;
+                    self.decks[0] = Some(deck);
+                    self.shared.has_source.store(true, Ordering::Relaxed);
+                    self.shared.finished.store(false, Ordering::Relaxed);
+                }
                 Command::Seek(secs) => {
                     if let Some(d) = self.decks[self.front].as_mut() {
                         d.pos = (secs * d.src_rate).clamp(0.0, d.frames.max(0.0));
@@ -1011,3 +1054,4 @@ pub fn decode_check(path: &Path) -> Result<f64> {
     let frames = (samples.len() / channels) as f64;
     Ok(frames / src_rate.max(1.0))
 }
+

@@ -30,6 +30,11 @@ Windows, and Linux from a single codebase.
 - **Club crossfade + bass-swap** — Now Playing → *Crossfade* (3–10 s). Tracks fade
   into each other on auto-advance and Next, with a low-shelf that rolls the bass off
   the outgoing track and brings it up on the incoming one.
+- **AI karaoke** — Now Playing → *Karaoke* separates the track into stems with a
+  neural model (UVR MDX-Net, run via ONNX Runtime), then plays the instrumental.
+  Two checkboxes — *Music* and *Vocals* — let you hear the backing track, the
+  isolated acapella, or both. The model downloads once (~64 MB) and each song is
+  separated once (a few seconds to a minute, in the background) and cached.
 - **Now Playing view** — large art, time-synced `.lrc` lyrics, and audio
   visualizers (spectrum bars, spinning vinyl, reactive orbs, beat particles) driven
   by a live FFT tap.
@@ -49,13 +54,18 @@ Windows, and Linux from a single codebase.
 | Now Playing       | Click the artwork in the transport bar          |
 | Scratch           | Now Playing → *Spinning vinyl*, then drag it    |
 | Crossfade         | Now Playing → *Crossfade* menu                  |
+| Karaoke           | Now Playing → *Karaoke*, then *Music* / *Vocals* |
+| Play / pause      | Space (or F8)                                   |
+| Seek ∓5 s         | ← / →                                           |
 | Library actions   | **Options** menu (Add Folder, Rescan)           |
 | Theme / EQ        | **Options** → *Theme* / *Equalizer*             |
 | Show/hide queue   | **Options** → *Show queue*                      |
 
 ## Build & run
 
-Requires a [Rust toolchain](https://rustup.rs) (1.97+).
+Requires a [Rust toolchain](https://rustup.rs) (1.97+). The first build fetches a
+prebuilt ONNX Runtime for the `ort` crate (used by the AI karaoke feature); it's
+statically linked, so the finished binary needs no separate runtime installed.
 
 ```bash
 cargo run --release                 # launch, then "Add Folder"
@@ -82,11 +92,14 @@ Drop an icon at `assets/Crescendo.icns` before running to embed one.
 
 ## Where data lives
 
-The library index and remembered volume are stored per-platform:
+The library index and remembered settings are one JSON file per platform:
 
 - macOS: `~/Library/Application Support/Crescendo/library.json`
 - Linux: `~/.local/share/Crescendo/library.json`
 - Windows: `%APPDATA%\Crescendo\data\library.json`
+
+The AI-karaoke model (downloaded on first use) and the separated-stem cache live
+alongside it, in `models/` and `cache/` under the same directory.
 
 ## Layout
 
@@ -95,6 +108,7 @@ The library index and remembered volume are stored per-platform:
 | `src/main.rs`   | Entry point, CLI args, headless `--check`        |
 | `src/app.rs`    | egui app: state, scanning, track list, transport |
 | `src/audio.rs`  | In-memory PCM engine: decks, scratch, crossfade, EQ, FFT |
+| `src/separate.rs`| AI vocal removal: MDX-Net via ONNX Runtime, STFT/ISTFT |
 | `src/library.rs`| Track model, folder scan, metadata, persistence  |
 | `src/viz.rs`    | Audio visualizers (bars, vinyl, orbs, particles) |
 | `src/theme.rs`  | Runtime light/dark palette + fonts               |

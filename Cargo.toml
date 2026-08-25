@@ -12,9 +12,12 @@ egui_extras = { version = "0.36.1", features = ["all_loaders"] }
 image = "0.25.10"
 lofty = "0.25.1"
 muda = "0.19.3"
+ndarray = "0.17.2"
+ort = { version = "2.0.0-rc.13", features = ["ndarray"] }
 rfd = "0.17.2"
 rodio = { version = "0.22.2", default-features = false, features = ["symphonia-all", "playback"] }
 rustfft = "6.4.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
+ureq = "2"
 walkdir = "2.5.0"

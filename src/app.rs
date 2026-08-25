@@ -11,7 +11,8 @@ use egui::{
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const ARTIST_ROW_HEIGHT: f32 = 50.0;
@@ -103,6 +104,20 @@ enum Icon {
     Next,
 }
 
+/// A message from the background separation worker to the UI thread.
+enum SepMsg {
+    /// Progress text ("Downloading model… 42%", "Separating vocals… 60%").
+    Status(String),
+    /// Stems (instrumental, vocals) are ready for `path`, at 44.1 kHz stereo.
+    Ready {
+        path: PathBuf,
+        inst: Arc<Vec<f32>>,
+        voc: Arc<Vec<f32>>,
+    },
+    /// Separation could not be set up (model download / load failed).
+    Failed(String),
+}
+
 /// Payload dragged from a track row into the queue.
 struct LibDrag(Track);
 /// Payload for reordering an item already in the queue (its current index).
@@ -149,6 +164,20 @@ pub struct CrescendoApp {
     now_playing_view: bool,
     show_lyrics: bool,
     lyrics_cache: HashMap<PathBuf, library::Lyrics>,
+
+    // Karaoke / AI stem separation.
+    karaoke_on: bool,
+    karaoke_music: bool,  // include the instrumental stem
+    karaoke_vocals: bool, // include the vocal stem
+    /// Cached separated stems (instrumental, vocals) @ 44.1 kHz, by track path.
+    stems: HashMap<PathBuf, (Arc<Vec<f32>>, Arc<Vec<f32>>)>,
+    /// What the engine currently has loaded as stems: (path, music, vocals).
+    /// `None` means the original file is playing.
+    karaoke_loaded: Option<(PathBuf, bool, bool)>,
+    karaoke_status: Option<String>,
+    sep_job_tx: Option<Sender<PathBuf>>,
+    sep_msg_rx: Option<Receiver<SepMsg>>,
+    sep_inflight: Option<PathBuf>,
     viz_kind: crate::viz::VizKind,
     visualizer: crate::viz::Visualizer,
 
@@ -233,6 +262,15 @@ impl CrescendoApp {
             now_playing_view: false,
             show_lyrics: true,
             lyrics_cache: HashMap::new(),
+            karaoke_on: false,
+            karaoke_music: true,
+            karaoke_vocals: false,
+            stems: HashMap::new(),
+            karaoke_loaded: None,
+            karaoke_status: None,
+            sep_job_tx: None,
+            sep_msg_rx: None,
+            sep_inflight: None,
             viz_kind: crate::viz::VizKind::AlbumArt,
             visualizer: crate::viz::Visualizer::new(),
             scratch_prev_angle: None,
@@ -489,6 +527,9 @@ impl CrescendoApp {
                     self.play_progress = 0.0;
                     self.play_counted = false;
                     self.crossfade_fired = false;
+                    // The engine now holds the original file; karaoke (if on)
+                    // re-separates and swaps this new track in via reconcile.
+                    self.karaoke_loaded = None;
                 }
                 Err(e) => self.audio_err = Some(e.to_string()),
             }
@@ -655,6 +696,47 @@ impl CrescendoApp {
             self.lib.queue.push(self.lib.tracks[i].clone());
         }
         self.save();
+    }
+
+    /// Keyboard transport: play/pause, seek, and track skip. Bound to the space
+    /// bar and arrow keys (which always reach us), plus the F7/F8/F9 media-key
+    /// legends when the OS delivers them as function keys. Ignored while a text
+    /// field or slider has focus, so typing in search still works.
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        // Skip while a widget (search field, slider) holds keyboard focus.
+        if ctx.memory(|m| m.focused()).is_some() {
+            return;
+        }
+        use egui::Key;
+        let pressed = |k: Key| ctx.input(|i| i.key_pressed(k));
+
+        // Play / pause.
+        if pressed(Key::Space) || pressed(Key::F8) {
+            self.toggle_pause();
+        }
+        // Rewind / forward by 5 s.
+        if pressed(Key::ArrowLeft) {
+            self.seek_relative(-5.0);
+        }
+        if pressed(Key::ArrowRight) {
+            self.seek_relative(5.0);
+        }
+        // Previous / next track (Mac media-key legends ⏮ / ⏭).
+        if pressed(Key::F7) {
+            self.prev_track();
+        }
+        if pressed(Key::F9) {
+            self.next_track(self.xfade());
+        }
+    }
+
+    /// Seek the current track by `delta` seconds, clamped to its bounds.
+    fn seek_relative(&mut self, delta: f64) {
+        let (Some(audio), Some(np)) = (&self.audio, &self.now_playing) else {
+            return;
+        };
+        let target = (audio.position() + delta).clamp(0.0, np.duration.max(0.0));
+        audio.seek(target);
     }
 
     fn auto_advance(&mut self) {
@@ -1191,6 +1273,190 @@ impl CrescendoApp {
 
     // --- UI: Now Playing full view ------------------------------------------
 
+    // --- karaoke / AI stem separation ---------------------------------------
+
+    /// Toggle karaoke. Turning it on kicks off (or reuses) separation of the
+    /// current track; turning it off restores the original file.
+    fn toggle_karaoke(&mut self) {
+        self.karaoke_on = !self.karaoke_on;
+        if !self.karaoke_on {
+            self.karaoke_status = None;
+            self.restore_original();
+        }
+    }
+
+    /// Lazily spawn the background separation worker (downloads the model on
+    /// first use, then loads it and serves separation jobs off the UI thread).
+    fn ensure_worker(&mut self) {
+        if self.sep_job_tx.is_some() {
+            return;
+        }
+        let (job_tx, job_rx) = mpsc::channel::<PathBuf>();
+        let (msg_tx, msg_rx) = mpsc::channel::<SepMsg>();
+        std::thread::spawn(move || {
+            let model = match crate::separate::ensure_model(|d, t| {
+                let pct = if t > 0 { d * 100 / t } else { 0 };
+                let _ = msg_tx.send(SepMsg::Status(format!("Downloading model… {pct}%")));
+            }) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = msg_tx.send(SepMsg::Failed(e.to_string()));
+                    return;
+                }
+            };
+            let mut sep = match crate::separate::Separator::load(&model) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = msg_tx.send(SepMsg::Failed(e.to_string()));
+                    return;
+                }
+            };
+            for path in job_rx {
+                // Reuse a disk-cached separation if we have one.
+                if let Some((inst, voc)) = crate::separate::load_stems(&path) {
+                    let _ = msg_tx.send(SepMsg::Ready {
+                        path,
+                        inst: Arc::new(inst),
+                        voc: Arc::new(voc),
+                    });
+                    continue;
+                }
+                let (samples, ch, rate) = match crate::audio::decode_pcm(&path) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = msg_tx.send(SepMsg::Failed(e.to_string()));
+                        continue;
+                    }
+                };
+                let stereo = crate::separate::to_model_stereo(&samples, ch, rate);
+                let inst = match sep.separate(&stereo, |p| {
+                    let _ = msg_tx
+                        .send(SepMsg::Status(format!("Separating vocals… {}%", (p * 100.0) as u32)));
+                }) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = msg_tx.send(SepMsg::Failed(e.to_string()));
+                        continue;
+                    }
+                };
+                let voc: Vec<f32> = stereo.iter().zip(&inst).map(|(o, i)| o - i).collect();
+                crate::separate::save_stems(&path, &inst, &voc);
+                let _ = msg_tx.send(SepMsg::Ready {
+                    path,
+                    inst: Arc::new(inst),
+                    voc: Arc::new(voc),
+                });
+            }
+        });
+        self.sep_job_tx = Some(job_tx);
+        self.sep_msg_rx = Some(msg_rx);
+    }
+
+    /// Ask the worker to separate `path` (unless it's cached or already running).
+    fn request_separation(&mut self, path: PathBuf) {
+        if self.stems.contains_key(&path) || self.sep_inflight.as_ref() == Some(&path) {
+            return;
+        }
+        self.ensure_worker();
+        if let Some(tx) = &self.sep_job_tx {
+            if tx.send(path.clone()).is_ok() {
+                self.sep_inflight = Some(path);
+                self.karaoke_status = Some("Separating vocals…".to_string());
+            }
+        }
+    }
+
+    /// Drain worker messages: update status, install finished stems.
+    fn poll_separation(&mut self) {
+        let Some(rx) = &self.sep_msg_rx else { return };
+        let msgs: Vec<SepMsg> = rx.try_iter().collect();
+        for msg in msgs {
+            match msg {
+                SepMsg::Status(s) => {
+                    if self.sep_inflight.is_some() {
+                        self.karaoke_status = Some(s);
+                    }
+                }
+                SepMsg::Ready { path, inst, voc } => {
+                    if self.stems.len() > 5 {
+                        // Keep memory bounded; the current track re-caches on demand.
+                        self.stems.clear();
+                    }
+                    self.stems.insert(path.clone(), (inst, voc));
+                    if self.sep_inflight.as_ref() == Some(&path) {
+                        self.sep_inflight = None;
+                        self.karaoke_status = None;
+                    }
+                }
+                SepMsg::Failed(e) => {
+                    self.audio_err = Some(format!("vocal separation: {e}"));
+                    self.karaoke_status = None;
+                    self.sep_inflight = None;
+                    self.karaoke_on = false;
+                    self.restore_original();
+                }
+            }
+        }
+    }
+
+    /// Reconcile playback with the karaoke state each frame: while on, swap the
+    /// engine to the selected stems of the current track (separating first if
+    /// needed); the original keeps playing until the stems are ready.
+    fn reconcile_karaoke(&mut self) {
+        if !self.karaoke_on {
+            return;
+        }
+        let Some(path) = self.now_playing.as_ref().map(|t| t.path.clone()) else {
+            return;
+        };
+        let desired = (path.clone(), self.karaoke_music, self.karaoke_vocals);
+        if self.karaoke_loaded.as_ref() == Some(&desired) {
+            return;
+        }
+        if let Some((inst, voc)) = self.stems.get(&path).cloned() {
+            self.load_stem_mix(&inst, &voc);
+            self.karaoke_loaded = Some(desired);
+            self.karaoke_status = None;
+        } else {
+            self.request_separation(path);
+        }
+    }
+
+    /// Build the interleaved buffer for the current Music/Vocals selection and
+    /// swap the engine to it at the current position.
+    fn load_stem_mix(&mut self, inst: &Arc<Vec<f32>>, voc: &Arc<Vec<f32>>) {
+        let pos = self.audio.as_ref().map(|a| a.position()).unwrap_or(0.0);
+        let mix: Arc<Vec<f32>> = match (self.karaoke_music, self.karaoke_vocals) {
+            (true, false) => inst.clone(),
+            (false, true) => voc.clone(),
+            (true, true) => Arc::new(
+                inst.iter().zip(voc.iter()).map(|(a, b)| a + b).collect(),
+            ),
+            (false, false) => Arc::new(vec![0.0; inst.len()]),
+        };
+        if let Some(audio) = &mut self.audio {
+            audio.play_pcm(mix, 2, crate::separate::MODEL_SR as f64, pos);
+        }
+    }
+
+    /// Restore the original (unseparated) file into the engine at the current
+    /// position — used when karaoke is turned off.
+    fn restore_original(&mut self) {
+        if self.karaoke_loaded.is_none() {
+            return;
+        }
+        self.karaoke_loaded = None;
+        let Some(path) = self.now_playing.as_ref().map(|t| t.path.clone()) else {
+            return;
+        };
+        let pos = self.audio.as_ref().map(|a| a.position()).unwrap_or(0.0);
+        if let Ok((samples, ch, rate)) = crate::audio::decode_pcm(&path) {
+            if let Some(audio) = &mut self.audio {
+                audio.play_pcm(samples, ch, rate, pos);
+            }
+        }
+    }
+
     fn lyrics_for(&mut self, path: &Path) -> library::Lyrics {
         if let Some(l) = self.lyrics_cache.get(path) {
             return l.clone();
@@ -1227,6 +1493,25 @@ impl CrescendoApp {
                 ui.add_space(8.0);
                 if ui.selectable_label(self.show_lyrics, "Lyrics").clicked() {
                     self.show_lyrics = !self.show_lyrics;
+                }
+                ui.add_space(4.0);
+                // Karaoke: AI stem separation. When on, Music / Vocals choose
+                // which separated stems to play; a spinner shows while a track
+                // is being separated (once per song, then cached).
+                if self.karaoke_on {
+                    if let Some(status) = self.karaoke_status.clone() {
+                        ui.spinner();
+                        ui.label(RichText::new(status).size(11.0).color(theme::muted()));
+                    }
+                    ui.checkbox(&mut self.karaoke_vocals, "Vocals");
+                    ui.checkbox(&mut self.karaoke_music, "Music");
+                }
+                if ui
+                    .selectable_label(self.karaoke_on, "Karaoke")
+                    .on_hover_text("AI vocal removal — separate the instrumental")
+                    .clicked()
+                {
+                    self.toggle_karaoke();
                 }
                 ui.add_space(4.0);
                 ui.menu_button(format!("Visual: {}", self.viz_kind.label()), |ui| {
@@ -2088,7 +2373,10 @@ impl eframe::App for CrescendoApp {
         self.art_budget = ART_BUDGET_PER_FRAME;
         self.art_pending = false;
         self.poll_scans();
+        self.handle_keys(&ctx);
         self.auto_advance();
+        self.poll_separation();
+        self.reconcile_karaoke();
         self.accrue_stats();
         if let Some(a) = &self.audio {
             a.apply_eq(&self.lib.eq);
@@ -2188,8 +2476,18 @@ impl eframe::App for CrescendoApp {
 
         let playing =
             matches!(&self.audio, Some(a) if !a.is_paused() && self.now_playing.is_some());
-        if playing || self.pending_scans > 0 || self.art_pending {
-            ctx.request_repaint_after(Duration::from_millis(if self.art_pending { 16 } else { 200 }));
+        // Keep polling the separation worker (progress, and swap when ready)
+        // even while paused.
+        let separating = self.sep_inflight.is_some();
+        if playing || self.pending_scans > 0 || self.art_pending || separating {
+            let ms = if self.art_pending {
+                16
+            } else if separating {
+                150
+            } else {
+                200
+            };
+            ctx.request_repaint_after(Duration::from_millis(ms));
         }
     }
 

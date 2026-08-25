@@ -39,7 +39,12 @@ the native app menu bar row is clickable (it belongs to the focused app).
 
 ## Data / persistence
 
-Everything is one JSON file (serde): `~/Library/Application Support/Crescendo/library.json`
+The AI karaoke model lives in `…/Crescendo/models/` (downloaded on first use) and separated stems are
+cached in `…/Crescendo/cache/` (one 16-bit file per karaoke'd track). Note the real data dir is
+`~/Library/Application Support/com.Crescendo.Crescendo/` (ProjectDirs `com.Crescendo.Crescendo`); an
+older stray `…/Crescendo/` dir may linger.
+
+Everything else is one JSON file (serde): `~/Library/Application Support/Crescendo/library.json`
 (Linux `~/.local/share/...`, Windows `%APPDATA%\Crescendo\data\...`). It stores folders, the track
 index, volume, queue, `show_queue`, `now_playing`, `stats`, `theme`, `eq`, and `crossfade_secs`. Missing fields use
 `#[serde(default)]`. **Never write test data here** — I once overwrote the user's real scan with
@@ -62,7 +67,18 @@ placeholder tracks; recover by re-registering their folder (`~/Documents/Music`)
   volume, scratch rate, EQ) via atomics in `Shared`; discrete events carrying big data (Load a decoded
   track, Seek, Stop) via an mpsc `Command` channel drained once per frame; position + end-of-track
   published back through atomics. FFT `Analysis` tap + 3-band DJ `Biquad` EQ live inside the engine.
-  `decode_check()` backs `--check` (headless decode, no device).
+  `decode_check()` backs `--check` (headless decode, no device). `play_pcm()` +
+  `Command::LoadPcm` load a provided in-memory buffer at a given position, preserving pause — the
+  primitive that swaps between the original file and the AI-separated karaoke stems seamlessly.
+- `separate.rs` — **AI vocal removal**. Runs a UVR MDX-Net instrumental model (`UVR-MDX-NET-Inst_HQ_3`,
+  ~64 MB, downloaded once to `…/Crescendo/models/`) via **ONNX Runtime** (`ort`, statically linked —
+  no dylib to bundle). `Separator` does the torch-matching STFT (n_fft 6144, hop 1024, Hann/periodic,
+  center reflect-pad, first `dim_f` bins) → `[1,4,dim_f,dim_t]` (`[L_re,L_im,R_re,R_im]`) → ort →
+  ISTFT (window² OLA norm), chunked (chunk `hop*(dim_t-1)`, `trim=n_fft/2`, `step=chunk-2*trim`). The
+  ort output is the instrumental; vocals = original − instrumental. `to_model_stereo` resamples to
+  44.1 kHz; `save_stems`/`load_stems` cache both stems 16-bit under `…/Crescendo/cache/`. Pipeline
+  mirrors `seanghay/uvr-mdx-infer`. Phase cancellation was tried first and abandoned — it can't touch
+  wide/decorrelated mixes (the whole library measured as such).
 - `viz.rs` — `Visualizer` + `VizKind` (AlbumArt/Bars/Vinyl/Orbs/Particles), all painter-drawn.
 - `theme.rs` — runtime palette (thread-local `ACTIVE` `Colors`), `theme::accent()/text()/...`
   accessors, `apply(ctx, &ThemeConfig, system_dark)`, `install_fonts` (Roboto Serif).
@@ -124,7 +140,10 @@ macOS menu bar** (Options: Library management, Theme, Equalizer, Rescan, Show/Cl
 **customizable theme** (Options→Theme: light+dark palettes, per-role pickers, accent harmony swatches,
 Auto follows OS), **3-band DJ EQ** (Options→Equalizer: biquad low-shelf/mid-peak/high-shelf, kills,
 presets, On toggle), **turntable scratch** (drag the vinyl visualizer), **club crossfade + bass-swap**
-(Now Playing→Crossfade), Roboto Serif font, crescendo-hairpin wordmark, volume trailing-fill.
+(Now Playing→Crossfade), **AI karaoke** (Now Playing→Karaoke: neural stem separation, Music/Vocals
+checkboxes to play the instrumental, the acapella, or both), **keyboard transport** (Space/F8
+play-pause, ←/→ seek ±5 s, F7/F9 prev/next when the OS sends them as F-keys), Roboto Serif font,
+crescendo-hairpin wordmark, volume trailing-fill.
 
 Palette (default): bg `#1D2128`, text `#F4F2F2`, components `#215E61` (teal), accent `#FF9E20` (orange).
 
