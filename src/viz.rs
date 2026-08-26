@@ -12,6 +12,7 @@ pub enum VizKind {
     Vinyl,
     Orbs,
     Particles,
+    WolfVision,
 }
 
 impl VizKind {
@@ -22,14 +23,16 @@ impl VizKind {
             VizKind::Vinyl => "Spinning vinyl",
             VizKind::Orbs => "Reactive orbs",
             VizKind::Particles => "Particles",
+            VizKind::WolfVision => "Wolf vision",
         }
     }
-    pub const ALL: [VizKind; 5] = [
+    pub const ALL: [VizKind; 6] = [
         VizKind::AlbumArt,
         VizKind::Bars,
         VizKind::Vinyl,
         VizKind::Orbs,
         VizKind::Particles,
+        VizKind::WolfVision,
     ];
 }
 
@@ -45,6 +48,7 @@ pub struct Visualizer {
     spectrum: Vec<f32>, // smoothed
     angle: f32,
     orb_phase: f32,
+    wolf_phase: f32,
     particles: Vec<Particle>,
     last_beat: u64,
     rng: u32,
@@ -56,6 +60,7 @@ impl Visualizer {
             spectrum: vec![0.0; crate::audio::BINS],
             angle: 0.0,
             orb_phase: 0.0,
+            wolf_phase: 0.0,
             particles: Vec::new(),
             last_beat: 0,
             rng: 0x2545_f491,
@@ -88,6 +93,33 @@ impl Visualizer {
             VizKind::Vinyl => self.vinyl(painter, rect, a, pos, art),
             VizKind::Orbs => self.orbs(painter, rect, a, dt),
             VizKind::Particles => self.particles_viz(painter, rect, a, dt),
+            VizKind::WolfVision => self.wolf(painter, rect, a, dt),
+        }
+    }
+
+    /// A dog-tuned visualizer: fast-scrolling, high-contrast blue/yellow bars
+    /// (the two hues dogs see) that pulse with the music and flip colour on the
+    /// beat — motion and contrast over fine detail.
+    fn wolf(&mut self, painter: &Painter, rect: Rect, a: &Analysis, dt: f32) {
+        self.wolf_phase += dt;
+        let blue = theme::component();
+        let yellow = theme::accent();
+        let cols = 14i32;
+        let bw = rect.width() / cols as f32;
+        let scroll = (self.wolf_phase * 110.0) % (2.0 * bw);
+        let beat = a.beat_strength > 0.4;
+        let cy = rect.center().y;
+        for i in -1..=cols {
+            let x = rect.left() + i as f32 * bw + scroll;
+            let even = i.rem_euclid(2) == 0;
+            let col = if even ^ beat { blue } else { yellow };
+            let wobble = 0.5 + 0.5 * (self.wolf_phase * 3.0 + i as f32 * 0.8).sin();
+            let h = rect.height() * (0.18 + (0.55 * a.level + 0.25 * a.bass) * wobble);
+            let r = Rect::from_min_max(
+                egui::pos2(x, cy - h * 0.5),
+                egui::pos2(x + bw * 0.78, cy + h * 0.5),
+            );
+            painter.rect_filled(r, CornerRadius::same(4), col);
         }
     }
 

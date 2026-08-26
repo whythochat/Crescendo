@@ -22,6 +22,14 @@ fn main() -> eframe::Result<()> {
         std::process::exit(run_check(args.get(2).map(PathBuf::from)));
     }
 
+    // `crescendo --howl <in.wav> <out.wav>` runs the howl effect over a file.
+    if args.get(1).map(|s| s.as_str()) == Some("--howl") {
+        std::process::exit(run_howl(
+            args.get(2).map(PathBuf::from),
+            args.get(3).map(PathBuf::from),
+        ));
+    }
+
     // `crescendo --separate <in> [out.wav]` runs AI vocal removal on one
     // file, writes the instrumental WAV, and prints a vocal-band energy check.
     if args.get(1).map(|s| s.as_str()) == Some("--separate") {
@@ -142,6 +150,65 @@ fn run_separate(input: Option<PathBuf>, output: Option<PathBuf>) -> i32 {
     let _ = write_wav_stereo(&voc_path, &vocals, separate::MODEL_SR as u32);
     println!("wrote {}\n      {}", out.display(), voc_path.display());
     0
+}
+
+fn run_howl(input: Option<PathBuf>, output: Option<PathBuf>) -> i32 {
+    let (Some(input), Some(output)) = (input, output) else {
+        eprintln!("usage: crescendo --howl <in.wav> <out.wav>");
+        return 2;
+    };
+    let (samples, sr) = match read_wav_stereo(&input) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("read {}: {e}", input.display());
+            return 1;
+        }
+    };
+    let mut fx = audio::HowlFx::new(sr as f32);
+    let mut out = samples.clone();
+    let mut i = 0;
+    while i + 1 < out.len() {
+        let (mut l, mut r) = (out[i], out[i + 1]);
+        fx.process(&mut l, &mut r);
+        out[i] = l.clamp(-1.0, 1.0);
+        out[i + 1] = r.clamp(-1.0, 1.0);
+        i += 2;
+    }
+    if let Err(e) = write_wav_stereo(&output, &out, sr) {
+        eprintln!("write {}: {e}", output.display());
+        return 1;
+    }
+    println!("wrote {}", output.display());
+    0
+}
+
+/// Minimal 16-bit PCM stereo WAV reader (matches `write_wav_stereo`).
+fn read_wav_stereo(path: &Path) -> std::io::Result<(Vec<f32>, u32)> {
+    let bytes = std::fs::read(path)?;
+    let err = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_string());
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(err("not a WAV"));
+    }
+    let sr = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+    // Find the "data" chunk.
+    let mut pos = 12;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]) as usize;
+        let body = pos + 8;
+        if id == b"data" {
+            let end = (body + size).min(bytes.len());
+            let mut out = Vec::with_capacity((end - body) / 2);
+            let mut i = body;
+            while i + 1 < end {
+                out.push(i16::from_le_bytes([bytes[i], bytes[i + 1]]) as f32 / 32767.0);
+                i += 2;
+            }
+            return Ok((out, sr));
+        }
+        pos = body + size + (size & 1);
+    }
+    Err(err("no data chunk"))
 }
 
 /// Minimal 16-bit PCM stereo WAV writer.

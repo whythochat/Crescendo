@@ -208,9 +208,13 @@ pub struct CrescendoApp {
 
     // Dog Mode extras (session toggles).
     home_alone: bool,
+    calm_meter: bool,
+    nap_deadline: Option<Instant>,
+    nap_len: Duration,
     bark_on: bool,
     bark: Option<crate::bark::BarkListener>,
     last_bark_count: u64,
+    bark_pending: Option<Instant>,
 
     eq_window_open: bool,
 
@@ -302,9 +306,13 @@ impl CrescendoApp {
             last_dark: Some(initial_dark),
             last_dog: dog_mode,
             home_alone: false,
+            calm_meter: false,
+            nap_deadline: None,
+            nap_len: Duration::ZERO,
             bark_on: false,
             bark: None,
             last_bark_count: 0,
+            bark_pending: None,
             eq_window_open: false,
             native_menu: crate::menu::NativeMenu::new(&cc.egui_ctx, lib_show_queue, dog_mode),
             scan_rx: None,
@@ -1529,6 +1537,69 @@ impl CrescendoApp {
         }
     }
 
+    /// Fetch: bound to a random track right now. "Go get a song!"
+    fn fetch(&mut self) {
+        if let Some(idx) = self.random_filtered() {
+            self.play_track(self.lib.tracks[idx].clone(), true, 0.0);
+        }
+    }
+
+    /// Zoomies: high-energy play — shuffle on, the busiest visualizer, and a
+    /// fresh random track to burn off the excitement.
+    fn start_zoomies(&mut self) {
+        self.shuffle = true;
+        self.viz_kind = crate::viz::VizKind::Particles;
+        self.fetch();
+    }
+
+    /// Start (or cancel with 0) a nap timer: after `mins` the volume fades out
+    /// over the final minute and playback pauses.
+    fn set_nap(&mut self, mins: u64) {
+        if mins == 0 {
+            self.nap_deadline = None;
+            self.nap_len = Duration::ZERO;
+            if let Some(a) = &self.audio {
+                a.set_fade(1.0);
+            }
+        } else {
+            self.nap_len = Duration::from_secs(mins * 60);
+            self.nap_deadline = Some(Instant::now() + self.nap_len);
+        }
+    }
+
+    /// Each frame: run the nap-timer fade and pause at the end.
+    fn update_nap(&mut self) {
+        let Some(deadline) = self.nap_deadline else { return };
+        let now = Instant::now();
+        let fade = if now >= deadline {
+            0.0
+        } else {
+            let remaining = (deadline - now).as_secs_f32();
+            (remaining / 60.0).min(1.0) // fade over the last minute
+        };
+        if let Some(a) = &self.audio {
+            a.set_fade(fade);
+        }
+        if now >= deadline {
+            // Time's up: pause and reset the fade so the next play is at full level.
+            if let Some(a) = &self.audio {
+                if !a.is_paused() {
+                    a.toggle_pause();
+                }
+                a.set_fade(1.0);
+            }
+            self.nap_deadline = None;
+        }
+    }
+
+    /// Remaining nap time in whole minutes, if a nap is running.
+    fn nap_remaining_min(&self) -> Option<u64> {
+        self.nap_deadline.map(|d| {
+            let s = d.saturating_duration_since(Instant::now()).as_secs();
+            s.div_ceil(60)
+        })
+    }
+
     /// Toggle experimental bark control (mic → play/pause). Opens the mic lazily.
     fn toggle_bark(&mut self) {
         self.bark_on = !self.bark_on;
@@ -1553,16 +1624,31 @@ impl CrescendoApp {
         }
     }
 
-    /// Each frame: a new bark toggles play/pause.
+    /// Each frame: one bark toggles play/pause; two quick barks (< 600 ms apart)
+    /// skip to the next track.
     fn poll_bark(&mut self) {
         if !self.bark_on {
             return;
         }
         let Some(b) = &self.bark else { return };
         let count = b.count();
+        let now = Instant::now();
+        let window = Duration::from_millis(600);
         if count != self.last_bark_count {
             self.last_bark_count = count;
-            self.toggle_pause();
+            match self.bark_pending.take() {
+                // A second bark within the window → next track.
+                Some(prev) if now.duration_since(prev) < window => {
+                    self.next_track(self.xfade());
+                }
+                // First bark → wait to see if a second one follows.
+                _ => self.bark_pending = Some(now),
+            }
+        } else if let Some(prev) = self.bark_pending {
+            if now.duration_since(prev) >= window {
+                self.bark_pending = None;
+                self.toggle_pause(); // lone bark → play/pause
+            }
         }
     }
 
@@ -1647,17 +1733,27 @@ impl CrescendoApp {
         });
     }
 
-    /// The Dog-Mode-only helpers (Howl-along / Home Alone / Bark) for the toolbar.
+    /// The Dog-Mode-only helpers for the wrapping toolbar.
     fn np_dog_controls(&mut self, ui: &mut egui::Ui) {
         if ui
             .selectable_label(
                 self.karaoke_on && self.karaoke_vocals && !self.karaoke_music,
                 "🐺 Howl-along",
             )
-            .on_hover_text("Play just the vocals to sing to")
+            .on_hover_text("Play just the vocals to sing to (as a howling pack)")
             .clicked()
         {
             self.howl_along();
+        }
+        if ui.button("🦴 Fetch").on_hover_text("Fetch a random song!").clicked() {
+            self.fetch();
+        }
+        if ui
+            .button("⚡ Zoomies")
+            .on_hover_text("High-energy: shuffle + a fresh random track")
+            .clicked()
+        {
+            self.start_zoomies();
         }
         if ui
             .selectable_label(self.home_alone, "🏠 Home Alone")
@@ -1667,8 +1763,34 @@ impl CrescendoApp {
             self.toggle_home_alone();
         }
         if ui
+            .selectable_label(self.calm_meter, "🧘 Calm")
+            .on_hover_text("Soothe the visuals during loud passages (visuals only)")
+            .clicked()
+        {
+            self.calm_meter = !self.calm_meter;
+        }
+        // Nap timer: fade out and pause after a while.
+        let nap_label = match self.nap_remaining_min() {
+            Some(m) => format!("😴 Nap: {m}m"),
+            None => "😴 Nap".to_string(),
+        };
+        ui.menu_button(nap_label, |ui| {
+            if ui.selectable_label(self.nap_deadline.is_none(), "Off").clicked() {
+                self.set_nap(0);
+                ui.close();
+            }
+            for mins in [15u64, 30, 60] {
+                if ui.selectable_label(false, format!("{mins} minutes")).clicked() {
+                    self.set_nap(mins);
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text("Fade out and pause after a while");
+        if ui
             .selectable_label(self.bark_on, "🔊 Bark")
-            .on_hover_text("Experimental: bark into the mic to play/pause (best on headphones)")
+            .on_hover_text("Experimental: 1 bark = play/pause, 2 = next (best on headphones)")
             .clicked()
         {
             self.toggle_bark();
@@ -1715,7 +1837,17 @@ impl CrescendoApp {
         let tex = self.cover(ctx, &key, &track.path);
         let lyrics = self.lyrics_for(&track.path);
         let pos = self.audio.as_ref().map(|a| a.position()).unwrap_or(0.0);
-        let analysis = self.audio.as_ref().map(|a| a.analysis()).unwrap_or_default();
+        let mut analysis = self.audio.as_ref().map(|a| a.analysis()).unwrap_or_default();
+        if self.calm_meter {
+            // Calm-o-meter: damp loud/busy passages so the visuals stay soothing
+            // (visuals only — never touches the volume).
+            analysis.level *= 0.35;
+            analysis.bass *= 0.4;
+            analysis.beat_strength *= 0.25;
+            for s in &mut analysis.spectrum {
+                *s *= 0.5;
+            }
+        }
         let dt = ctx.input(|i| i.stable_dt);
         let want_lyrics = self.show_lyrics && !matches!(lyrics, library::Lyrics::None);
 
@@ -2539,6 +2671,13 @@ impl eframe::App for CrescendoApp {
         self.poll_separation();
         self.reconcile_karaoke();
         self.poll_bark();
+        self.update_nap();
+        // Howl effect: on while Howl-along is playing the isolated vocal.
+        if let Some(a) = &self.audio {
+            let howling =
+                self.lib.dog_mode && self.karaoke_on && self.karaoke_vocals && !self.karaoke_music;
+            a.set_howl(howling);
+        }
         self.accrue_stats();
         if let Some(a) = &self.audio {
             a.apply_eq(&self.lib.eq);
