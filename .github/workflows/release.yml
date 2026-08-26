@@ -1,0 +1,102 @@
+name: Release
+
+# Builds Crescendo on each native OS runner and attaches the packaged apps to a
+# GitHub Release. Trigger by pushing a version tag (e.g. `v0.1.0`), or run
+# manually from the Actions tab with a tag input.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            artifact: Crescendo-macos-arm64.dmg
+          - os: ubuntu-latest
+            artifact: Crescendo-linux-x86_64.tar.gz
+          - os: windows-latest
+            artifact: Crescendo-windows-x86_64.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Linux: cpal needs ALSA, rfd needs GTK, winit/glow need X11 + GL.
+      - name: Install Linux build deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev libgtk-3-dev libxkbcommon-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libgl1-mesa-dev libssl-dev
+
+      - name: Build release
+        run: cargo build --release
+
+      # --- package -------------------------------------------------------------
+      - name: Package macOS (.dmg)
+        if: runner.os == 'macOS'
+        run: |
+          ./bundle-macos.sh
+          hdiutil create -volname Crescendo -srcfolder Crescendo.app \
+            -ov -format UDZO "${{ matrix.artifact }}"
+
+      - name: Package Linux (.tar.gz)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist/Crescendo
+          cp target/release/crescendo dist/Crescendo/
+          cp README.md dist/Crescendo/ 2>/dev/null || true
+          # Bundle the ONNX Runtime shared lib if the build produced one.
+          find target/release -maxdepth 1 -name 'libonnxruntime*.so*' \
+            -exec cp {} dist/Crescendo/ \; 2>/dev/null || true
+          tar -C dist -czf "${{ matrix.artifact }}" Crescendo
+
+      - name: Package Windows (.zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/crescendo.exe dist/
+          Get-ChildItem target/release -Filter 'onnxruntime*.dll' -ErrorAction SilentlyContinue |
+            ForEach-Object { Copy-Item $_.FullName dist/ }
+          Compress-Archive -Path dist/* -DestinationPath "${{ matrix.artifact }}" -Force
+
+      - name: Attach to release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: Crescendo ${{ github.event.inputs.tag || github.ref_name }}
+          body: |
+            Native builds of Crescendo.
+
+            | Platform | Download |
+            |----------|----------|
+            | macOS (Apple Silicon) | `Crescendo-macos-arm64.dmg` |
+            | Linux (x86_64) | `Crescendo-linux-x86_64.tar.gz` |
+            | Windows (x86_64) | `Crescendo-windows-x86_64.zip` |
+
+            Notes:
+            - **macOS**: open the `.dmg`, drag Crescendo to Applications, then right-click → Open the first time (ad-hoc signed, no Developer ID).
+            - **Linux**: extract and run `./Crescendo/crescendo`. Needs ALSA/GTK at runtime (`libasound2`, `libgtk-3-0`).
+            - **Windows**: extract and run `crescendo.exe`.
+            - The AI-karaoke model (~64 MB) downloads on first use of the Karaoke feature.
+          files: ${{ matrix.artifact }}
+          fail_on_unmatched_files: true
