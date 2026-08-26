@@ -14,7 +14,7 @@ if [[ ! -x "$BIN" ]]; then
   cargo build --release
 fi
 
-echo "Assembling $APP…"
+echo "Assembling ${APP}…"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/crescendo"
