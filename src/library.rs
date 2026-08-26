@@ -66,6 +66,10 @@ pub struct Library {
     /// Crossfade duration in seconds for track transitions; 0 = off (hard cut).
     #[serde(default)]
     pub crossfade_secs: f32,
+    /// Dog Mode: dichromatic dog-vision theme, canine-safe audio, paw-sized
+    /// controls, and howl-along / home-alone helpers.
+    #[serde(default)]
+    pub dog_mode: bool,
 }
 
 /// 3-band DJ EQ: Low / Mid / High gains in dB, each with a kill switch.
@@ -197,6 +201,7 @@ impl Default for Library {
             theme: ThemeConfig::default(),
             eq: EqSettings::default(),
             crossfade_secs: 0.0,
+            dog_mode: false,
         }
     }
 }

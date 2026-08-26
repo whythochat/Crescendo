@@ -35,6 +35,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>NSHighResolutionCapable</key> <true/>
     <key>LSMinimumSystemVersion</key>  <string>11.0</string>
     <key>LSApplicationCategoryType</key> <string>public.app-category.music</string>
+    <key>NSMicrophoneUsageDescription</key> <string>Dog Mode's optional "bark control" listens for a bark to play or pause.</string>
 </dict>
 </plist>
 PLIST

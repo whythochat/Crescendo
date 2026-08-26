@@ -204,6 +204,17 @@ pub struct CrescendoApp {
     theme_window_open: bool,
     theme_dirty: bool,
     last_dark: Option<bool>,
+    last_dog: bool,
+
+    // Dog Mode extras (session toggles).
+    home_alone: bool,
+    calm_meter: bool,
+    nap_deadline: Option<Instant>,
+    nap_len: Duration,
+    bark_on: bool,
+    bark: Option<crate::bark::BarkListener>,
+    last_bark_count: u64,
+    bark_pending: Option<Instant>,
 
     eq_window_open: bool,
 
@@ -231,10 +242,16 @@ impl CrescendoApp {
             .map(|t| t == egui::Theme::Dark)
             .unwrap_or(true);
         let initial_dark = theme::effective_dark(&lib.theme, system_dark);
-        theme::apply(&cc.egui_ctx, &lib.theme, system_dark);
+        if lib.dog_mode {
+            theme::apply_dog(&cc.egui_ctx);
+        } else {
+            theme::apply(&cc.egui_ctx, &lib.theme, system_dark);
+        }
+        let dog_mode = lib.dog_mode;
         let (audio, audio_err) = match AudioPlayer::new() {
             Ok(mut a) => {
                 a.set_volume(lib.volume);
+                a.set_dog_safe(dog_mode);
                 (Some(a), None)
             }
             Err(e) => (None, Some(e.to_string())),
@@ -287,8 +304,17 @@ impl CrescendoApp {
             theme_window_open: false,
             theme_dirty: false,
             last_dark: Some(initial_dark),
+            last_dog: dog_mode,
+            home_alone: false,
+            calm_meter: false,
+            nap_deadline: None,
+            nap_len: Duration::ZERO,
+            bark_on: false,
+            bark: None,
+            last_bark_count: 0,
+            bark_pending: None,
             eq_window_open: false,
-            native_menu: crate::menu::NativeMenu::new(&cc.egui_ctx, lib_show_queue),
+            native_menu: crate::menu::NativeMenu::new(&cc.egui_ctx, lib_show_queue, dog_mode),
             scan_rx: None,
             pending_scans: 0,
         };
@@ -982,6 +1008,11 @@ impl CrescendoApp {
                 self.save();
                 ui.close();
             }
+            ui.separator();
+            let mut dog = self.lib.dog_mode;
+            if ui.checkbox(&mut dog, "🐾 Dog Mode").changed() {
+                self.toggle_dog_mode();
+            }
         });
     }
 
@@ -1466,6 +1497,161 @@ impl CrescendoApp {
         }
     }
 
+    // --- Dog Mode -----------------------------------------------------------
+
+    /// Toggle Dog Mode: dichromatic dog-vision theme, canine-safe audio, and (via
+    /// the theme scale) paw-sized controls. Also defaults to a motion-forward
+    /// visualizer, which reads better to a dog's motion-tuned eyes.
+    fn toggle_dog_mode(&mut self) {
+        self.lib.dog_mode = !self.lib.dog_mode;
+        if let Some(a) = &self.audio {
+            a.set_dog_safe(self.lib.dog_mode);
+        }
+        if self.lib.dog_mode {
+            self.viz_kind = crate::viz::VizKind::Particles;
+        } else {
+            self.home_alone = false;
+        }
+        self.save();
+    }
+
+    /// Howl-along: play the isolated vocal stem so the dog can sing to it — just
+    /// karaoke with Music off and Vocals on.
+    fn howl_along(&mut self) {
+        self.karaoke_music = false;
+        self.karaoke_vocals = true;
+        self.karaoke_on = true; // reconcile_karaoke separates + swaps in the acapella
+    }
+
+    /// Home Alone: keep gentle music going for a dog left by itself — loop the
+    /// whole library on shuffle and make sure something is playing.
+    fn toggle_home_alone(&mut self) {
+        self.home_alone = !self.home_alone;
+        if self.home_alone {
+            self.repeat = Repeat::All;
+            self.shuffle = true;
+            let idle = matches!(&self.audio, Some(a) if a.is_paused()) || self.now_playing.is_none();
+            if idle {
+                self.toggle_pause();
+            }
+        }
+    }
+
+    /// Fetch: bound to a random track right now. "Go get a song!"
+    fn fetch(&mut self) {
+        if let Some(idx) = self.random_filtered() {
+            self.play_track(self.lib.tracks[idx].clone(), true, 0.0);
+        }
+    }
+
+    /// Zoomies: high-energy play — shuffle on, the busiest visualizer, and a
+    /// fresh random track to burn off the excitement.
+    fn start_zoomies(&mut self) {
+        self.shuffle = true;
+        self.viz_kind = crate::viz::VizKind::Particles;
+        self.fetch();
+    }
+
+    /// Start (or cancel with 0) a nap timer: after `mins` the volume fades out
+    /// over the final minute and playback pauses.
+    fn set_nap(&mut self, mins: u64) {
+        if mins == 0 {
+            self.nap_deadline = None;
+            self.nap_len = Duration::ZERO;
+            if let Some(a) = &self.audio {
+                a.set_fade(1.0);
+            }
+        } else {
+            self.nap_len = Duration::from_secs(mins * 60);
+            self.nap_deadline = Some(Instant::now() + self.nap_len);
+        }
+    }
+
+    /// Each frame: run the nap-timer fade and pause at the end.
+    fn update_nap(&mut self) {
+        let Some(deadline) = self.nap_deadline else { return };
+        let now = Instant::now();
+        let fade = if now >= deadline {
+            0.0
+        } else {
+            let remaining = (deadline - now).as_secs_f32();
+            (remaining / 60.0).min(1.0) // fade over the last minute
+        };
+        if let Some(a) = &self.audio {
+            a.set_fade(fade);
+        }
+        if now >= deadline {
+            // Time's up: pause and reset the fade so the next play is at full level.
+            if let Some(a) = &self.audio {
+                if !a.is_paused() {
+                    a.toggle_pause();
+                }
+                a.set_fade(1.0);
+            }
+            self.nap_deadline = None;
+        }
+    }
+
+    /// Remaining nap time in whole minutes, if a nap is running.
+    fn nap_remaining_min(&self) -> Option<u64> {
+        self.nap_deadline.map(|d| {
+            let s = d.saturating_duration_since(Instant::now()).as_secs();
+            s.div_ceil(60)
+        })
+    }
+
+    /// Toggle experimental bark control (mic → play/pause). Opens the mic lazily.
+    fn toggle_bark(&mut self) {
+        self.bark_on = !self.bark_on;
+        if self.bark_on {
+            if self.bark.is_none() {
+                match crate::bark::BarkListener::new() {
+                    Ok(b) => {
+                        self.last_bark_count = b.count();
+                        self.bark = Some(b);
+                    }
+                    Err(e) => {
+                        self.audio_err = Some(format!("bark control: {e}"));
+                        self.bark_on = false;
+                    }
+                }
+            }
+            if let Some(b) = &self.bark {
+                b.set_enabled(true);
+            }
+        } else if let Some(b) = &self.bark {
+            b.set_enabled(false);
+        }
+    }
+
+    /// Each frame: one bark toggles play/pause; two quick barks (< 600 ms apart)
+    /// skip to the next track.
+    fn poll_bark(&mut self) {
+        if !self.bark_on {
+            return;
+        }
+        let Some(b) = &self.bark else { return };
+        let count = b.count();
+        let now = Instant::now();
+        let window = Duration::from_millis(600);
+        if count != self.last_bark_count {
+            self.last_bark_count = count;
+            match self.bark_pending.take() {
+                // A second bark within the window → next track.
+                Some(prev) if now.duration_since(prev) < window => {
+                    self.next_track(self.xfade());
+                }
+                // First bark → wait to see if a second one follows.
+                _ => self.bark_pending = Some(now),
+            }
+        } else if let Some(prev) = self.bark_pending {
+            if now.duration_since(prev) >= window {
+                self.bark_pending = None;
+                self.toggle_pause(); // lone bark → play/pause
+            }
+        }
+    }
+
     fn lyrics_for(&mut self, path: &Path) -> library::Lyrics {
         if let Some(l) = self.lyrics_cache.get(path) {
             return l.clone();
@@ -1486,78 +1672,164 @@ impl CrescendoApp {
         }
     }
 
+    /// The Lyrics / Karaoke / Visual / Crossfade controls shared by the Now
+    /// Playing control row — rendered right-aligned normally, or inline in the
+    /// wrapping Dog-Mode toolbar.
+    fn np_shared_controls(&mut self, ui: &mut egui::Ui) {
+        if ui.selectable_label(self.show_lyrics, "Lyrics").clicked() {
+            self.show_lyrics = !self.show_lyrics;
+        }
+        ui.add_space(4.0);
+        // Karaoke: AI stem separation. When on, Music / Vocals choose which
+        // separated stems to play; a spinner shows while a track is separating.
+        if self.karaoke_on {
+            if let Some(status) = self.karaoke_status.clone() {
+                ui.spinner();
+                ui.label(RichText::new(status).size(11.0).color(theme::muted()));
+            }
+            ui.checkbox(&mut self.karaoke_vocals, "Vocals");
+            ui.checkbox(&mut self.karaoke_music, "Music");
+        }
+        if ui
+            .selectable_label(self.karaoke_on, "Karaoke")
+            .on_hover_text("AI vocal removal — separate the instrumental")
+            .clicked()
+        {
+            self.toggle_karaoke();
+        }
+        ui.add_space(4.0);
+        ui.menu_button(format!("Visual: {}", self.viz_kind.label()), |ui| {
+            for k in crate::viz::VizKind::ALL {
+                if ui.selectable_label(self.viz_kind == k, k.label()).clicked() {
+                    self.viz_kind = k;
+                    ui.close();
+                }
+            }
+        });
+        ui.add_space(4.0);
+        // Club crossfade: fade + bass-swap between tracks on auto-advance and
+        // Next. 0 = hard cut.
+        let xf_label = if self.lib.crossfade_secs <= 0.0 {
+            "Crossfade: off".to_string()
+        } else {
+            format!("Crossfade: {:.0}s", self.lib.crossfade_secs)
+        };
+        ui.menu_button(xf_label, |ui| {
+            for secs in [0.0f32, 3.0, 6.0, 10.0] {
+                let label = if secs <= 0.0 {
+                    "Off".to_string()
+                } else {
+                    format!("{secs:.0} seconds")
+                };
+                if ui
+                    .selectable_label((self.lib.crossfade_secs - secs).abs() < 0.01, label)
+                    .clicked()
+                {
+                    self.lib.crossfade_secs = secs;
+                    self.save();
+                    ui.close();
+                }
+            }
+        });
+    }
+
+    /// The Dog-Mode-only helpers for the wrapping toolbar.
+    fn np_dog_controls(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .selectable_label(
+                self.karaoke_on && self.karaoke_vocals && !self.karaoke_music,
+                "🐺 Howl-along",
+            )
+            .on_hover_text("Play just the vocals to sing to (as a howling pack)")
+            .clicked()
+        {
+            self.howl_along();
+        }
+        if ui.button("🦴 Fetch").on_hover_text("Fetch a random song!").clicked() {
+            self.fetch();
+        }
+        if ui
+            .button("⚡ Zoomies")
+            .on_hover_text("High-energy: shuffle + a fresh random track")
+            .clicked()
+        {
+            self.start_zoomies();
+        }
+        if ui
+            .selectable_label(self.home_alone, "🏠 Home Alone")
+            .on_hover_text("Loop gentle music on shuffle while you're out")
+            .clicked()
+        {
+            self.toggle_home_alone();
+        }
+        if ui
+            .selectable_label(self.calm_meter, "🧘 Calm")
+            .on_hover_text("Soothe the visuals during loud passages (visuals only)")
+            .clicked()
+        {
+            self.calm_meter = !self.calm_meter;
+        }
+        // Nap timer: fade out and pause after a while.
+        let nap_label = match self.nap_remaining_min() {
+            Some(m) => format!("😴 Nap: {m}m"),
+            None => "😴 Nap".to_string(),
+        };
+        ui.menu_button(nap_label, |ui| {
+            if ui.selectable_label(self.nap_deadline.is_none(), "Off").clicked() {
+                self.set_nap(0);
+                ui.close();
+            }
+            for mins in [15u64, 30, 60] {
+                if ui.selectable_label(false, format!("{mins} minutes")).clicked() {
+                    self.set_nap(mins);
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text("Fade out and pause after a while");
+        if ui
+            .selectable_label(self.bark_on, "🔊 Bark")
+            .on_hover_text("Experimental: 1 bark = play/pause, 2 = next (best on headphones)")
+            .clicked()
+        {
+            self.toggle_bark();
+        }
+    }
+
     fn now_playing_full(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let Some(track) = self.now_playing.clone() else {
             self.now_playing_view = false;
             return;
         };
 
-        // Control row (in the view, not the title bar).
-        ui.horizontal(|ui| {
-            ui.add_space(6.0);
-            if ui.button("‹ Back").clicked() {
-                self.now_playing_view = false;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(8.0);
-                if ui.selectable_label(self.show_lyrics, "Lyrics").clicked() {
-                    self.show_lyrics = !self.show_lyrics;
+        // Control row. In Dog Mode it's a wrapping toolbar of paw-sized buttons
+        // that flow onto the next line instead of colliding; otherwise the usual
+        // Back on the left with the controls right-aligned.
+        if self.lib.dog_mode {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().button_padding = vec2(18.0, 12.0);
+                ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+                ui.spacing_mut().interact_size.y = 42.0;
+                ui.spacing_mut().icon_width = 24.0;
+                if ui.button("‹ Back").clicked() {
+                    self.now_playing_view = false;
                 }
-                ui.add_space(4.0);
-                // Karaoke: AI stem separation. When on, Music / Vocals choose
-                // which separated stems to play; a spinner shows while a track
-                // is being separated (once per song, then cached).
-                if self.karaoke_on {
-                    if let Some(status) = self.karaoke_status.clone() {
-                        ui.spinner();
-                        ui.label(RichText::new(status).size(11.0).color(theme::muted()));
-                    }
-                    ui.checkbox(&mut self.karaoke_vocals, "Vocals");
-                    ui.checkbox(&mut self.karaoke_music, "Music");
+                self.np_dog_controls(ui);
+                self.np_shared_controls(ui);
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                if ui.button("‹ Back").clicked() {
+                    self.now_playing_view = false;
                 }
-                if ui
-                    .selectable_label(self.karaoke_on, "Karaoke")
-                    .on_hover_text("AI vocal removal — separate the instrumental")
-                    .clicked()
-                {
-                    self.toggle_karaoke();
-                }
-                ui.add_space(4.0);
-                ui.menu_button(format!("Visual: {}", self.viz_kind.label()), |ui| {
-                    for k in crate::viz::VizKind::ALL {
-                        if ui.selectable_label(self.viz_kind == k, k.label()).clicked() {
-                            self.viz_kind = k;
-                            ui.close();
-                        }
-                    }
-                });
-                ui.add_space(4.0);
-                // Club crossfade: fade + bass-swap between tracks on auto-advance
-                // and Next. 0 = hard cut.
-                let xf_label = if self.lib.crossfade_secs <= 0.0 {
-                    "Crossfade: off".to_string()
-                } else {
-                    format!("Crossfade: {:.0}s", self.lib.crossfade_secs)
-                };
-                ui.menu_button(xf_label, |ui| {
-                    for secs in [0.0f32, 3.0, 6.0, 10.0] {
-                        let label = if secs <= 0.0 {
-                            "Off".to_string()
-                        } else {
-                            format!("{secs:.0} seconds")
-                        };
-                        if ui
-                            .selectable_label((self.lib.crossfade_secs - secs).abs() < 0.01, label)
-                            .clicked()
-                        {
-                            self.lib.crossfade_secs = secs;
-                            self.save();
-                            ui.close();
-                        }
-                    }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    self.np_shared_controls(ui);
                 });
             });
-        });
+        }
         ui.add_space(6.0);
         ui.separator();
 
@@ -1565,7 +1837,17 @@ impl CrescendoApp {
         let tex = self.cover(ctx, &key, &track.path);
         let lyrics = self.lyrics_for(&track.path);
         let pos = self.audio.as_ref().map(|a| a.position()).unwrap_or(0.0);
-        let analysis = self.audio.as_ref().map(|a| a.analysis()).unwrap_or_default();
+        let mut analysis = self.audio.as_ref().map(|a| a.analysis()).unwrap_or_default();
+        if self.calm_meter {
+            // Calm-o-meter: damp loud/busy passages so the visuals stay soothing
+            // (visuals only — never touches the volume).
+            analysis.level *= 0.35;
+            analysis.bass *= 0.4;
+            analysis.beat_strength *= 0.25;
+            for s in &mut analysis.spectrum {
+                *s *= 0.5;
+            }
+        }
         let dt = ctx.input(|i| i.stable_dt);
         let want_lyrics = self.show_lyrics && !matches!(lyrics, library::Lyrics::None);
 
@@ -2286,24 +2568,26 @@ impl CrescendoApp {
         let live_pos = self.audio.as_ref().map(|a| a.position()).unwrap_or(0.0);
         let mut pos = if self.seeking { self.seek_preview } else { live_pos };
 
+        // Paw-sized transport in Dog Mode.
+        let s = if self.lib.dog_mode { 1.5 } else { 1.0 };
         ui.horizontal(|ui| {
             let is_paused = self.audio.as_ref().map(|a| a.is_paused()).unwrap_or(true);
             let playing = self.now_playing.is_some() && !is_paused;
 
-            if toggle_icon_button(ui, Toggle::Shuffle, self.shuffle, 20.0)
+            if toggle_icon_button(ui, Toggle::Shuffle, self.shuffle, 20.0 * s)
                 .on_hover_text("Shuffle")
                 .clicked()
             {
                 self.shuffle = !self.shuffle;
             }
-            if icon_button(ui, Icon::Prev, 22.0).clicked() {
+            if icon_button(ui, Icon::Prev, 22.0 * s).clicked() {
                 self.prev_track();
             }
             let play_icon = if playing { Icon::Pause } else { Icon::Play };
-            if icon_button(ui, play_icon, 26.0).clicked() {
+            if icon_button(ui, play_icon, 26.0 * s).clicked() {
                 self.toggle_pause();
             }
-            if icon_button(ui, Icon::Next, 22.0).clicked() {
+            if icon_button(ui, Icon::Next, 22.0 * s).clicked() {
                 self.next_track(self.xfade());
             }
             let (loop_kind, loop_hint) = match self.repeat {
@@ -2311,7 +2595,7 @@ impl CrescendoApp {
                 Repeat::All => (Toggle::Loop, "Repeat: all"),
                 Repeat::One => (Toggle::LoopOne, "Repeat: one"),
             };
-            if toggle_icon_button(ui, loop_kind, self.repeat != Repeat::Off, 20.0)
+            if toggle_icon_button(ui, loop_kind, self.repeat != Repeat::Off, 20.0 * s)
                 .on_hover_text(loop_hint)
                 .clicked()
             {
@@ -2386,6 +2670,14 @@ impl eframe::App for CrescendoApp {
         self.auto_advance();
         self.poll_separation();
         self.reconcile_karaoke();
+        self.poll_bark();
+        self.update_nap();
+        // Howl effect: on while Howl-along is playing the isolated vocal.
+        if let Some(a) = &self.audio {
+            let howling =
+                self.lib.dog_mode && self.karaoke_on && self.karaoke_vocals && !self.karaoke_music;
+            a.set_howl(howling);
+        }
         self.accrue_stats();
         if let Some(a) = &self.audio {
             a.apply_eq(&self.lib.eq);
@@ -2407,10 +2699,11 @@ impl eframe::App for CrescendoApp {
                     self.lib.queue.clear();
                     self.save();
                 }
+                crate::menu::MenuAction::ToggleDogMode => self.toggle_dog_mode(),
             }
         }
         if let Some(m) = &self.native_menu {
-            m.sync(self.lib.show_queue);
+            m.sync(self.lib.show_queue, self.lib.dog_mode);
         }
 
         // Re-apply the theme when the OS light/dark flips or the user edited it.
@@ -2419,9 +2712,15 @@ impl eframe::App for CrescendoApp {
             .map(|t| t == egui::Theme::Dark)
             .unwrap_or(true);
         let dark = theme::effective_dark(&self.lib.theme, system_dark);
-        if self.theme_dirty || self.last_dark != Some(dark) {
-            theme::apply(&ctx, &self.lib.theme, system_dark);
+        let dog = self.lib.dog_mode;
+        if self.theme_dirty || self.last_dark != Some(dark) || self.last_dog != dog {
+            if dog {
+                theme::apply_dog(&ctx);
+            } else {
+                theme::apply(&ctx, &self.lib.theme, system_dark);
+            }
             self.last_dark = Some(dark);
+            self.last_dog = dog;
             if self.theme_dirty {
                 self.save();
                 self.theme_dirty = false;

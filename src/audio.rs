@@ -106,6 +106,13 @@ struct Shared {
     // and it advances even while paused so you hear the record move.
     scratch: AtomicBool,
     scratch_rate: AtomicU32, // f32 bits
+    // Dog Mode: roll off harsh highs (dogs hear far past us and dislike them) and
+    // soft-limit peaks to protect sensitive ears.
+    dog_safe: AtomicBool,
+    // Howl effect: turn the isolated vocal into a wailing, echoing howl.
+    howl: AtomicBool,
+    // Nap-timer fade multiplier (1.0 normal → 0.0), separate from master volume.
+    fade: AtomicU32, // f32 bits
     // Feedback (audio -> UI).
     position: AtomicU64, // f64 bits, seconds, front deck
     finished: AtomicBool,
@@ -126,6 +133,9 @@ impl Shared {
             master_vol: AtomicU32::new(volume.to_bits()),
             scratch: AtomicBool::new(false),
             scratch_rate: AtomicU32::new(1.0f32.to_bits()),
+            dog_safe: AtomicBool::new(false),
+            howl: AtomicBool::new(false),
+            fade: AtomicU32::new(1.0f32.to_bits()),
             position: AtomicU64::new(0.0f64.to_bits()),
             finished: AtomicBool::new(false),
             has_source: AtomicBool::new(false),
@@ -280,6 +290,21 @@ impl AudioPlayer {
             .scratch_rate
             .store(1.0f32.to_bits(), Ordering::Relaxed);
         self.shared.scratch.store(false, Ordering::Relaxed);
+    }
+
+    /// Enable canine-safe output: a treble cut + gentle soft-limiter.
+    pub fn set_dog_safe(&self, on: bool) {
+        self.shared.dog_safe.store(on, Ordering::Relaxed);
+    }
+
+    /// Enable the howl effect (pitch-wavering + reverb) on the current audio.
+    pub fn set_howl(&self, on: bool) {
+        self.shared.howl.store(on, Ordering::Relaxed);
+    }
+
+    /// Nap-timer fade level (1.0 = full, 0.0 = silent), applied on top of volume.
+    pub fn set_fade(&self, f: f32) {
+        self.shared.fade.store(f.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
     /// Play a provided in-memory PCM buffer (interleaved), starting at `at_secs`,
@@ -567,6 +592,128 @@ impl Analyzer {
     }
 }
 
+/// Turns a voice into a howl: a slow pitch-wavering vibrato (a modulated delay
+/// line, which bends pitch without changing tempo) plus a distant reverb tail,
+/// and a little darkening. Processes the mixed stereo output in place.
+pub(crate) struct HowlFx {
+    sr: f32,
+    // Vibrato: a short delay whose length is swept by an LFO → wavering pitch.
+    vib_l: Vec<f32>,
+    vib_r: Vec<f32>,
+    vib_w: usize,
+    lfo: f32,
+    lfo2: f32, // a second, slower wail → a pack-mate voice
+    // Reverb: two feedback combs per channel for a rough outdoor tail.
+    combs: [FeedbackComb; 4], // L1, L2, R1, R2
+    // Darkening low-shelf-ish high cut.
+    dark: [Biquad; 2],
+}
+
+struct FeedbackComb {
+    buf: Vec<f32>,
+    idx: usize,
+    feedback: f32,
+}
+
+impl FeedbackComb {
+    fn new(len: usize, feedback: f32) -> Self {
+        FeedbackComb {
+            buf: vec![0.0; len.max(1)],
+            idx: 0,
+            feedback,
+        }
+    }
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.buf[self.idx];
+        self.buf[self.idx] = x + y * self.feedback;
+        self.idx = (self.idx + 1) % self.buf.len();
+        y
+    }
+}
+
+impl HowlFx {
+    pub(crate) fn new(sr: f32) -> Self {
+        let vib_len = (sr * 0.25) as usize + 4; // ~250 ms, room for a pack-mate voice
+        let mut dark = [Biquad::identity(); 2];
+        let (b0, b1, b2, a0, a1, a2) = highshelf(2500.0, sr, -9.0);
+        dark[0].set(b0, b1, b2, a0, a1, a2);
+        dark[1].set(b0, b1, b2, a0, a1, a2);
+        HowlFx {
+            sr,
+            vib_l: vec![0.0; vib_len],
+            vib_r: vec![0.0; vib_len],
+            vib_w: 0,
+            lfo: 0.0,
+            lfo2: 0.0,
+            combs: [
+                FeedbackComb::new((sr * 0.099) as usize, 0.55),
+                FeedbackComb::new((sr * 0.131) as usize, 0.48),
+                FeedbackComb::new((sr * 0.103) as usize, 0.55),
+                FeedbackComb::new((sr * 0.127) as usize, 0.48),
+            ],
+            dark,
+        }
+    }
+
+    #[inline]
+    fn tap(buf: &[f32], w: usize, delay: f32) -> f32 {
+        let n = buf.len();
+        let read = w as f32 - delay;
+        let read = if read < 0.0 { read + n as f32 } else { read };
+        let i0 = read.floor() as usize % n;
+        let i1 = (i0 + 1) % n;
+        let frac = read - read.floor();
+        buf[i0] * (1.0 - frac) + buf[i1] * frac
+    }
+
+    /// Process one stereo frame in place.
+    #[inline]
+    pub(crate) fn process(&mut self, l: &mut f32, r: &mut f32) {
+        // Vibrato LFO (~4 Hz wail) sweeping the delay ±depth samples.
+        self.lfo += std::f32::consts::TAU * 4.0 / self.sr;
+        if self.lfo > std::f32::consts::TAU {
+            self.lfo -= std::f32::consts::TAU;
+        }
+        let base = self.sr * 0.010; // 10 ms
+        let depth = self.sr * 0.006; // ± → strong pitch waver
+        let d_l = base + depth * self.lfo.sin();
+        let d_r = base + depth * (self.lfo + 1.7).sin(); // detuned other side
+
+        self.vib_l[self.vib_w] = *l;
+        self.vib_r[self.vib_w] = *r;
+        let mut wl = Self::tap(&self.vib_l, self.vib_w, d_l);
+        let mut wr = Self::tap(&self.vib_r, self.vib_w, d_r);
+
+        // Pack-mate: a second voice ~170 ms behind, wailing slower and detuned,
+        // so it sounds like another dog howling along.
+        self.lfo2 += std::f32::consts::TAU * 2.7 / self.sr;
+        if self.lfo2 > std::f32::consts::TAU {
+            self.lfo2 -= std::f32::consts::TAU;
+        }
+        let base2 = self.sr * 0.170;
+        let depth2 = self.sr * 0.009;
+        let p2_l = Self::tap(&self.vib_l, self.vib_w, base2 + depth2 * self.lfo2.sin());
+        let p2_r = Self::tap(&self.vib_r, self.vib_w, base2 + depth2 * (self.lfo2 + 2.3).sin());
+        wl = wl * 0.75 + p2_r * 0.5; // cross the pack-mate to the other side for width
+        wr = wr * 0.75 + p2_l * 0.5;
+
+        self.vib_w = (self.vib_w + 1) % self.vib_l.len();
+
+        // Reverb tail (two combs summed per channel).
+        let rev_l = self.combs[0].process(wl) + self.combs[1].process(wl);
+        let rev_r = self.combs[2].process(wr) + self.combs[3].process(wr);
+        wl += rev_l * 0.35;
+        wr += rev_r * 0.35;
+
+        // Darken, then blend heavily wet for the effect.
+        wl = self.dark[0].process(wl);
+        wr = self.dark[1].process(wr);
+        *l = *l * 0.15 + wl * 0.85;
+        *r = *r * 0.15 + wr * 0.85;
+    }
+}
+
 /// The single persistent `Source` that mixes the decks and applies master EQ,
 /// scratch, and volume — everything the app hears flows through here.
 struct EngineSource {
@@ -588,6 +735,11 @@ struct EngineSource {
     eq_enabled: bool,
     eq_cache: ([f32; 3], [bool; 3]),
     eq_check: usize,
+
+    /// Dog-safe treble-cut high-shelf, one biquad per channel.
+    dog_shelf: [Biquad; 2],
+    /// Howl effect (vibrato + reverb), applied when enabled.
+    howl_fx: HowlFx,
 
     analyzer: Analyzer,
 
@@ -619,6 +771,14 @@ impl EngineSource {
             eq_enabled: false,
             eq_cache: ([999.0; 3], [false; 3]),
             eq_check: 0,
+            dog_shelf: {
+                let mut b = [Biquad::identity(); 2];
+                let (b0, b1, b2, a0, a1, a2) = highshelf(5500.0, out_sr_f as f32, -14.0);
+                b[0].set(b0, b1, b2, a0, a1, a2);
+                b[1].set(b0, b1, b2, a0, a1, a2);
+                b
+            },
+            howl_fx: HowlFx::new(out_sr_f as f32),
             analyzer: Analyzer::new(out_sr_f as f32),
             frame: [0.0; 8],
             cursor: 0,
@@ -835,9 +995,22 @@ impl EngineSource {
             self.analyzer.feed(mono, &self.shared);
         }
 
-        let vol = f32::from_bits(self.shared.master_vol.load(Ordering::Relaxed));
+        // Howl effect: wavering pitch + reverb, turning the acapella into a howl.
+        if self.shared.howl.load(Ordering::Relaxed) {
+            self.howl_fx.process(&mut l, &mut r);
+        }
+
+        let vol = f32::from_bits(self.shared.master_vol.load(Ordering::Relaxed))
+            * f32::from_bits(self.shared.fade.load(Ordering::Relaxed));
         l *= vol;
         r *= vol;
+
+        // Dog-safe: roll off harsh highs and soft-limit peaks (tanh) so nothing
+        // is sharp or loud enough to hurt sensitive ears.
+        if self.shared.dog_safe.load(Ordering::Relaxed) {
+            l = (self.dog_shelf[0].process(l) * 0.85).tanh();
+            r = (self.dog_shelf[1].process(r) * 0.85).tanh();
+        }
 
         // Publish the front deck's position (in seconds).
         if let Some(d) = self.decks[front].as_ref() {
