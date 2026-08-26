@@ -48,5 +48,13 @@ fi
 codesign --force --deep --sign - "$APP" 2>/dev/null || \
   echo "note: codesign unavailable; you may need to right-click > Open the first time."
 
+# macOS caches app icons by path, so a rebuilt bundle at the same path can keep
+# showing the old icon. Touch it and re-register with Launch Services so Finder
+# and the Dock pick up the current icon.
+touch "$APP"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
+[[ -x "$LSREGISTER" ]] && "$LSREGISTER" -f "$APP" 2>/dev/null || true
+
 echo "Done → $PWD/$APP"
 echo "Launch with: open $APP"
+echo "(If the Dock still shows an old icon, run: killall Dock)"

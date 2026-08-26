@@ -34,20 +34,29 @@ fn main() -> eframe::Result<()> {
     // skipping the picker. Handy for launching straight into a library.
     let initial_folder = args.get(1).map(PathBuf::from).filter(|p| p.is_dir());
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Crescendo")
+        .with_inner_size([900.0, 620.0])
+        .with_min_inner_size([560.0, 400.0])
+        .with_app_id("com.crescendo.player")
+        // Unified title bar: our content (incl. the Options button) draws into
+        // the title bar area at full opacity. `titlebar_shown(false)` makes the
+        // title bar transparent (not hidden) so our dark background shows through
+        // instead of an opaque macOS bar washing it out; traffic lights still
+        // float over it, and the title text is hidden.
+        .with_fullsize_content_view(true)
+        .with_titlebar_shown(false)
+        .with_title_shown(false);
+
+    // Set the taskbar / window icon at runtime (crescendo symbol) so it's correct
+    // on Windows and Linux and when run unbundled; on macOS the Dock icon still
+    // comes from the .app bundle.
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Crescendo")
-            .with_inner_size([900.0, 620.0])
-            .with_min_inner_size([560.0, 400.0])
-            .with_app_id("com.crescendo.player")
-            // Unified title bar: our content (incl. the Options button) draws into
-            // the title bar area at full opacity. `titlebar_shown(false)` makes the
-            // title bar transparent (not hidden) so our dark background shows through
-            // instead of an opaque macOS bar washing it out; traffic lights still
-            // float over it, and the title text is hidden.
-            .with_fullsize_content_view(true)
-            .with_titlebar_shown(false)
-            .with_title_shown(false),
+        viewport,
         ..Default::default()
     };
 
