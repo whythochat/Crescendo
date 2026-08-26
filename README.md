@@ -43,6 +43,14 @@ Windows, and Linux from a single codebase.
 - **Listening stats** — a title-bar chip opens total time, play counts, top
   tracks/artists, streak, and a 7-day view.
 - **Search** — filter by title, artist, or album as you type.
+- **🐾 Dog Mode** — Options → *Dog Mode* reshapes the app for canine senses: a
+  dichromatic blue/yellow, larger-type theme; canine-safe audio (a treble cut and
+  soft-limiter for sensitive ears); paw-sized, wrapping transport controls; and a
+  motion-forward *Wolf vision* visualizer. The Now Playing toolbar adds **🐺 Howl-along**
+  (play the isolated vocal as a howling pack), **🦴 Fetch** (a random song), **⚡ Zoomies**,
+  **🏠 Home Alone** (loop gently on shuffle), **🧘 Calm** (soothe the visuals), a **😴 Nap**
+  timer (fade out and pause after 15/30/60 min), and experimental **🔊 Bark** control
+  (bark to play/pause; two barks to skip).
 
 ## Controls
 
@@ -60,6 +68,7 @@ Windows, and Linux from a single codebase.
 | Library actions   | **Options** menu (Add Folder, Rescan)           |
 | Theme / EQ        | **Options** → *Theme* / *Equalizer*             |
 | Show/hide queue   | **Options** → *Show queue*                      |
+| Dog Mode          | **Options** → *🐾 Dog Mode*                      |
 
 ## Build & run
 
@@ -110,9 +119,10 @@ alongside it, in `models/` and `cache/` under the same directory.
 | `src/audio.rs`  | In-memory PCM engine: decks, scratch, crossfade, EQ, FFT |
 | `src/separate.rs`| AI vocal removal: MDX-Net via ONNX Runtime, STFT/ISTFT |
 | `src/library.rs`| Track model, folder scan, metadata, persistence  |
-| `src/viz.rs`    | Audio visualizers (bars, vinyl, orbs, particles) |
-| `src/theme.rs`  | Runtime light/dark palette + fonts               |
+| `src/viz.rs`    | Audio visualizers (bars, vinyl, orbs, particles, wolf) |
+| `src/theme.rs`  | Runtime light/dark + Dog Mode palettes, fonts    |
 | `src/menu.rs`   | Native macOS menu bar (muda)                     |
+| `src/bark.rs`   | Dog Mode bark control (mic → transport)          |
 
 ## Notes on codecs
 
