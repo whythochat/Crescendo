@@ -1586,108 +1586,128 @@ impl CrescendoApp {
         }
     }
 
+    /// The Lyrics / Karaoke / Visual / Crossfade controls shared by the Now
+    /// Playing control row — rendered right-aligned normally, or inline in the
+    /// wrapping Dog-Mode toolbar.
+    fn np_shared_controls(&mut self, ui: &mut egui::Ui) {
+        if ui.selectable_label(self.show_lyrics, "Lyrics").clicked() {
+            self.show_lyrics = !self.show_lyrics;
+        }
+        ui.add_space(4.0);
+        // Karaoke: AI stem separation. When on, Music / Vocals choose which
+        // separated stems to play; a spinner shows while a track is separating.
+        if self.karaoke_on {
+            if let Some(status) = self.karaoke_status.clone() {
+                ui.spinner();
+                ui.label(RichText::new(status).size(11.0).color(theme::muted()));
+            }
+            ui.checkbox(&mut self.karaoke_vocals, "Vocals");
+            ui.checkbox(&mut self.karaoke_music, "Music");
+        }
+        if ui
+            .selectable_label(self.karaoke_on, "Karaoke")
+            .on_hover_text("AI vocal removal — separate the instrumental")
+            .clicked()
+        {
+            self.toggle_karaoke();
+        }
+        ui.add_space(4.0);
+        ui.menu_button(format!("Visual: {}", self.viz_kind.label()), |ui| {
+            for k in crate::viz::VizKind::ALL {
+                if ui.selectable_label(self.viz_kind == k, k.label()).clicked() {
+                    self.viz_kind = k;
+                    ui.close();
+                }
+            }
+        });
+        ui.add_space(4.0);
+        // Club crossfade: fade + bass-swap between tracks on auto-advance and
+        // Next. 0 = hard cut.
+        let xf_label = if self.lib.crossfade_secs <= 0.0 {
+            "Crossfade: off".to_string()
+        } else {
+            format!("Crossfade: {:.0}s", self.lib.crossfade_secs)
+        };
+        ui.menu_button(xf_label, |ui| {
+            for secs in [0.0f32, 3.0, 6.0, 10.0] {
+                let label = if secs <= 0.0 {
+                    "Off".to_string()
+                } else {
+                    format!("{secs:.0} seconds")
+                };
+                if ui
+                    .selectable_label((self.lib.crossfade_secs - secs).abs() < 0.01, label)
+                    .clicked()
+                {
+                    self.lib.crossfade_secs = secs;
+                    self.save();
+                    ui.close();
+                }
+            }
+        });
+    }
+
+    /// The Dog-Mode-only helpers (Howl-along / Home Alone / Bark) for the toolbar.
+    fn np_dog_controls(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .selectable_label(
+                self.karaoke_on && self.karaoke_vocals && !self.karaoke_music,
+                "🐺 Howl-along",
+            )
+            .on_hover_text("Play just the vocals to sing to")
+            .clicked()
+        {
+            self.howl_along();
+        }
+        if ui
+            .selectable_label(self.home_alone, "🏠 Home Alone")
+            .on_hover_text("Loop gentle music on shuffle while you're out")
+            .clicked()
+        {
+            self.toggle_home_alone();
+        }
+        if ui
+            .selectable_label(self.bark_on, "🔊 Bark")
+            .on_hover_text("Experimental: bark into the mic to play/pause (best on headphones)")
+            .clicked()
+        {
+            self.toggle_bark();
+        }
+    }
+
     fn now_playing_full(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let Some(track) = self.now_playing.clone() else {
             self.now_playing_view = false;
             return;
         };
 
-        // Control row (in the view, not the title bar).
-        ui.horizontal(|ui| {
-            ui.add_space(6.0);
-            if ui.button("‹ Back").clicked() {
-                self.now_playing_view = false;
-            }
-            // Dog Mode helpers: sing the acapella, or keep music going while alone.
-            if self.lib.dog_mode {
-                ui.add_space(8.0);
-                if ui
-                    .selectable_label(
-                        self.karaoke_on && self.karaoke_vocals && !self.karaoke_music,
-                        "🐺 Howl-along",
-                    )
-                    .on_hover_text("Play just the vocals to sing to")
-                    .clicked()
-                {
-                    self.howl_along();
+        // Control row. In Dog Mode it's a wrapping toolbar of paw-sized buttons
+        // that flow onto the next line instead of colliding; otherwise the usual
+        // Back on the left with the controls right-aligned.
+        if self.lib.dog_mode {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().button_padding = vec2(18.0, 12.0);
+                ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+                ui.spacing_mut().interact_size.y = 42.0;
+                ui.spacing_mut().icon_width = 24.0;
+                if ui.button("‹ Back").clicked() {
+                    self.now_playing_view = false;
                 }
-                ui.add_space(4.0);
-                if ui
-                    .selectable_label(self.home_alone, "🏠 Home Alone")
-                    .on_hover_text("Loop gentle music on shuffle while you're out")
-                    .clicked()
-                {
-                    self.toggle_home_alone();
+                self.np_dog_controls(ui);
+                self.np_shared_controls(ui);
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                if ui.button("‹ Back").clicked() {
+                    self.now_playing_view = false;
                 }
-                ui.add_space(4.0);
-                if ui
-                    .selectable_label(self.bark_on, "🔊 Bark")
-                    .on_hover_text("Experimental: bark into the mic to play/pause (best on headphones)")
-                    .clicked()
-                {
-                    self.toggle_bark();
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(8.0);
-                if ui.selectable_label(self.show_lyrics, "Lyrics").clicked() {
-                    self.show_lyrics = !self.show_lyrics;
-                }
-                ui.add_space(4.0);
-                // Karaoke: AI stem separation. When on, Music / Vocals choose
-                // which separated stems to play; a spinner shows while a track
-                // is being separated (once per song, then cached).
-                if self.karaoke_on {
-                    if let Some(status) = self.karaoke_status.clone() {
-                        ui.spinner();
-                        ui.label(RichText::new(status).size(11.0).color(theme::muted()));
-                    }
-                    ui.checkbox(&mut self.karaoke_vocals, "Vocals");
-                    ui.checkbox(&mut self.karaoke_music, "Music");
-                }
-                if ui
-                    .selectable_label(self.karaoke_on, "Karaoke")
-                    .on_hover_text("AI vocal removal — separate the instrumental")
-                    .clicked()
-                {
-                    self.toggle_karaoke();
-                }
-                ui.add_space(4.0);
-                ui.menu_button(format!("Visual: {}", self.viz_kind.label()), |ui| {
-                    for k in crate::viz::VizKind::ALL {
-                        if ui.selectable_label(self.viz_kind == k, k.label()).clicked() {
-                            self.viz_kind = k;
-                            ui.close();
-                        }
-                    }
-                });
-                ui.add_space(4.0);
-                // Club crossfade: fade + bass-swap between tracks on auto-advance
-                // and Next. 0 = hard cut.
-                let xf_label = if self.lib.crossfade_secs <= 0.0 {
-                    "Crossfade: off".to_string()
-                } else {
-                    format!("Crossfade: {:.0}s", self.lib.crossfade_secs)
-                };
-                ui.menu_button(xf_label, |ui| {
-                    for secs in [0.0f32, 3.0, 6.0, 10.0] {
-                        let label = if secs <= 0.0 {
-                            "Off".to_string()
-                        } else {
-                            format!("{secs:.0} seconds")
-                        };
-                        if ui
-                            .selectable_label((self.lib.crossfade_secs - secs).abs() < 0.01, label)
-                            .clicked()
-                        {
-                            self.lib.crossfade_secs = secs;
-                            self.save();
-                            ui.close();
-                        }
-                    }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    self.np_shared_controls(ui);
                 });
             });
-        });
+        }
         ui.add_space(6.0);
         ui.separator();
 
