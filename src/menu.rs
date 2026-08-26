@@ -14,6 +14,7 @@ pub enum MenuAction {
     Rescan,
     ToggleQueue,
     ClearQueue,
+    ToggleDogMode,
 }
 
 #[cfg(target_os = "macos")]
@@ -30,12 +31,14 @@ mod imp {
         id_rescan: MenuId,
         id_toggle: MenuId,
         id_clear: MenuId,
+        id_dog: MenuId,
         show_queue_item: CheckMenuItem,
+        dog_item: CheckMenuItem,
         queue: Arc<Mutex<Vec<MenuId>>>,
     }
 
     impl NativeMenu {
-        pub fn new(ctx: &egui::Context, show_queue: bool) -> Option<Self> {
+        pub fn new(ctx: &egui::Context, show_queue: bool, dog_mode: bool) -> Option<Self> {
             let menu = Menu::new();
 
             // Application menu (first submenu becomes the app menu on macOS).
@@ -70,6 +73,7 @@ mod imp {
             let rescan = MenuItem::new("Rescan Library", true, None);
             let show_queue_item = CheckMenuItem::new("Show Queue", true, show_queue, None);
             let clear = MenuItem::new("Clear Queue", true, None);
+            let dog_item = CheckMenuItem::new("🐾 Dog Mode", true, dog_mode, None);
             let options = Submenu::new("Options", true);
             options
                 .append_items(&[
@@ -80,6 +84,8 @@ mod imp {
                     &PredefinedMenuItem::separator(),
                     &show_queue_item,
                     &clear,
+                    &PredefinedMenuItem::separator(),
+                    &dog_item,
                 ])
                 .ok()?;
 
@@ -104,7 +110,9 @@ mod imp {
                 id_rescan: rescan.id().clone(),
                 id_toggle: show_queue_item.id().clone(),
                 id_clear: clear.id().clone(),
+                id_dog: dog_item.id().clone(),
                 show_queue_item,
+                dog_item,
                 queue,
                 _menu: menu,
             })
@@ -130,6 +138,8 @@ mod imp {
                         Some(MenuAction::ToggleQueue)
                     } else if id == self.id_clear {
                         Some(MenuAction::ClearQueue)
+                    } else if id == self.id_dog {
+                        Some(MenuAction::ToggleDogMode)
                     } else {
                         None
                     }
@@ -137,9 +147,12 @@ mod imp {
                 .collect()
         }
 
-        pub fn sync(&self, show_queue: bool) {
+        pub fn sync(&self, show_queue: bool, dog_mode: bool) {
             if self.show_queue_item.is_checked() != show_queue {
                 self.show_queue_item.set_checked(show_queue);
+            }
+            if self.dog_item.is_checked() != dog_mode {
+                self.dog_item.set_checked(dog_mode);
             }
         }
     }
@@ -152,13 +165,13 @@ mod imp {
     pub struct NativeMenu;
 
     impl NativeMenu {
-        pub fn new(_ctx: &egui::Context, _show_queue: bool) -> Option<Self> {
+        pub fn new(_ctx: &egui::Context, _show_queue: bool, _dog_mode: bool) -> Option<Self> {
             None
         }
         pub fn poll(&self) -> Vec<MenuAction> {
             Vec::new()
         }
-        pub fn sync(&self, _show_queue: bool) {}
+        pub fn sync(&self, _show_queue: bool, _dog_mode: bool) {}
     }
 }
 

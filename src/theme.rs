@@ -123,11 +123,34 @@ pub fn install_fonts(ctx: &Context) {
     ctx.set_fonts(fonts);
 }
 
+/// A high-contrast, dichromatic palette for Dog Mode. Dogs see roughly like
+/// red–green colour-blind humans (a blue–yellow world), so this leans on the two
+/// hues they can actually tell apart and drops any red/green signalling.
+pub fn dog_palette() -> Palette {
+    Palette {
+        bg: [0x0C, 0x16, 0x22],     // deep blue-black
+        text: [0xFF, 0xF1, 0xCB],   // warm near-yellow white
+        component: [0x2C, 0x74, 0xC4], // strong blue
+        accent: [0xFF, 0xD2, 0x1E], // bright yellow
+    }
+}
+
 /// Apply the palette (chosen by mode + system appearance) to egui.
 pub fn apply(ctx: &Context, cfg: &ThemeConfig, system_dark: bool) {
     let dark = effective_dark(cfg, system_dark);
     let p = if dark { cfg.dark } else { cfg.light };
-    let colors = derive(&p);
+    apply_palette(ctx, &p, dark, 1.0);
+}
+
+/// Apply the Dog-Mode palette with larger, paw-friendly type.
+pub fn apply_dog(ctx: &Context) {
+    apply_palette(ctx, &dog_palette(), true, 1.35);
+}
+
+/// Build and install egui visuals + text styles from a palette. `scale` grows
+/// the type and control padding (Dog Mode uses > 1 for legibility at a distance).
+fn apply_palette(ctx: &Context, p: &Palette, dark: bool, scale: f32) {
+    let colors = derive(p);
     ACTIVE.with(|c| *c.borrow_mut() = colors);
 
     let mut visuals = if dark { Visuals::dark() } else { Visuals::light() };
@@ -177,11 +200,11 @@ pub fn apply(ctx: &Context, cfg: &ThemeConfig, system_dark: bool) {
     ctx.all_styles_mut(move |style| {
         style.visuals = visuals.clone();
         use egui::TextStyle::*;
-        style.text_styles.insert(Heading, FontId::proportional(18.0));
-        style.text_styles.insert(Body, FontId::proportional(14.0));
-        style.text_styles.insert(Button, FontId::proportional(14.0));
-        style.text_styles.insert(Small, FontId::proportional(12.0));
-        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-        style.spacing.button_padding = egui::vec2(10.0, 6.0);
+        style.text_styles.insert(Heading, FontId::proportional(18.0 * scale));
+        style.text_styles.insert(Body, FontId::proportional(14.0 * scale));
+        style.text_styles.insert(Button, FontId::proportional(14.0 * scale));
+        style.text_styles.insert(Small, FontId::proportional(12.0 * scale));
+        style.spacing.item_spacing = egui::vec2(8.0 * scale, 8.0 * scale);
+        style.spacing.button_padding = egui::vec2(10.0 * scale, 6.0 * scale);
     });
 }

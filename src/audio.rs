@@ -106,6 +106,9 @@ struct Shared {
     // and it advances even while paused so you hear the record move.
     scratch: AtomicBool,
     scratch_rate: AtomicU32, // f32 bits
+    // Dog Mode: roll off harsh highs (dogs hear far past us and dislike them) and
+    // soft-limit peaks to protect sensitive ears.
+    dog_safe: AtomicBool,
     // Feedback (audio -> UI).
     position: AtomicU64, // f64 bits, seconds, front deck
     finished: AtomicBool,
@@ -126,6 +129,7 @@ impl Shared {
             master_vol: AtomicU32::new(volume.to_bits()),
             scratch: AtomicBool::new(false),
             scratch_rate: AtomicU32::new(1.0f32.to_bits()),
+            dog_safe: AtomicBool::new(false),
             position: AtomicU64::new(0.0f64.to_bits()),
             finished: AtomicBool::new(false),
             has_source: AtomicBool::new(false),
@@ -280,6 +284,11 @@ impl AudioPlayer {
             .scratch_rate
             .store(1.0f32.to_bits(), Ordering::Relaxed);
         self.shared.scratch.store(false, Ordering::Relaxed);
+    }
+
+    /// Enable canine-safe output: a treble cut + gentle soft-limiter.
+    pub fn set_dog_safe(&self, on: bool) {
+        self.shared.dog_safe.store(on, Ordering::Relaxed);
     }
 
     /// Play a provided in-memory PCM buffer (interleaved), starting at `at_secs`,
@@ -589,6 +598,9 @@ struct EngineSource {
     eq_cache: ([f32; 3], [bool; 3]),
     eq_check: usize,
 
+    /// Dog-safe treble-cut high-shelf, one biquad per channel.
+    dog_shelf: [Biquad; 2],
+
     analyzer: Analyzer,
 
     /// Interleaved output frame buffer + cursor (one render per `out_channels`).
@@ -619,6 +631,13 @@ impl EngineSource {
             eq_enabled: false,
             eq_cache: ([999.0; 3], [false; 3]),
             eq_check: 0,
+            dog_shelf: {
+                let mut b = [Biquad::identity(); 2];
+                let (b0, b1, b2, a0, a1, a2) = highshelf(5500.0, out_sr_f as f32, -14.0);
+                b[0].set(b0, b1, b2, a0, a1, a2);
+                b[1].set(b0, b1, b2, a0, a1, a2);
+                b
+            },
             analyzer: Analyzer::new(out_sr_f as f32),
             frame: [0.0; 8],
             cursor: 0,
@@ -838,6 +857,13 @@ impl EngineSource {
         let vol = f32::from_bits(self.shared.master_vol.load(Ordering::Relaxed));
         l *= vol;
         r *= vol;
+
+        // Dog-safe: roll off harsh highs and soft-limit peaks (tanh) so nothing
+        // is sharp or loud enough to hurt sensitive ears.
+        if self.shared.dog_safe.load(Ordering::Relaxed) {
+            l = (self.dog_shelf[0].process(l) * 0.85).tanh();
+            r = (self.dog_shelf[1].process(r) * 0.85).tanh();
+        }
 
         // Publish the front deck's position (in seconds).
         if let Some(d) = self.decks[front].as_ref() {

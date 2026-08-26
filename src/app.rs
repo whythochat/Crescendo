@@ -204,6 +204,13 @@ pub struct CrescendoApp {
     theme_window_open: bool,
     theme_dirty: bool,
     last_dark: Option<bool>,
+    last_dog: bool,
+
+    // Dog Mode extras (session toggles).
+    home_alone: bool,
+    bark_on: bool,
+    bark: Option<crate::bark::BarkListener>,
+    last_bark_count: u64,
 
     eq_window_open: bool,
 
@@ -231,10 +238,16 @@ impl CrescendoApp {
             .map(|t| t == egui::Theme::Dark)
             .unwrap_or(true);
         let initial_dark = theme::effective_dark(&lib.theme, system_dark);
-        theme::apply(&cc.egui_ctx, &lib.theme, system_dark);
+        if lib.dog_mode {
+            theme::apply_dog(&cc.egui_ctx);
+        } else {
+            theme::apply(&cc.egui_ctx, &lib.theme, system_dark);
+        }
+        let dog_mode = lib.dog_mode;
         let (audio, audio_err) = match AudioPlayer::new() {
             Ok(mut a) => {
                 a.set_volume(lib.volume);
+                a.set_dog_safe(dog_mode);
                 (Some(a), None)
             }
             Err(e) => (None, Some(e.to_string())),
@@ -287,8 +300,13 @@ impl CrescendoApp {
             theme_window_open: false,
             theme_dirty: false,
             last_dark: Some(initial_dark),
+            last_dog: dog_mode,
+            home_alone: false,
+            bark_on: false,
+            bark: None,
+            last_bark_count: 0,
             eq_window_open: false,
-            native_menu: crate::menu::NativeMenu::new(&cc.egui_ctx, lib_show_queue),
+            native_menu: crate::menu::NativeMenu::new(&cc.egui_ctx, lib_show_queue, dog_mode),
             scan_rx: None,
             pending_scans: 0,
         };
@@ -982,6 +1000,11 @@ impl CrescendoApp {
                 self.save();
                 ui.close();
             }
+            ui.separator();
+            let mut dog = self.lib.dog_mode;
+            if ui.checkbox(&mut dog, "🐾 Dog Mode").changed() {
+                self.toggle_dog_mode();
+            }
         });
     }
 
@@ -1466,6 +1489,83 @@ impl CrescendoApp {
         }
     }
 
+    // --- Dog Mode -----------------------------------------------------------
+
+    /// Toggle Dog Mode: dichromatic dog-vision theme, canine-safe audio, and (via
+    /// the theme scale) paw-sized controls. Also defaults to a motion-forward
+    /// visualizer, which reads better to a dog's motion-tuned eyes.
+    fn toggle_dog_mode(&mut self) {
+        self.lib.dog_mode = !self.lib.dog_mode;
+        if let Some(a) = &self.audio {
+            a.set_dog_safe(self.lib.dog_mode);
+        }
+        if self.lib.dog_mode {
+            self.viz_kind = crate::viz::VizKind::Particles;
+        } else {
+            self.home_alone = false;
+        }
+        self.save();
+    }
+
+    /// Howl-along: play the isolated vocal stem so the dog can sing to it — just
+    /// karaoke with Music off and Vocals on.
+    fn howl_along(&mut self) {
+        self.karaoke_music = false;
+        self.karaoke_vocals = true;
+        self.karaoke_on = true; // reconcile_karaoke separates + swaps in the acapella
+    }
+
+    /// Home Alone: keep gentle music going for a dog left by itself — loop the
+    /// whole library on shuffle and make sure something is playing.
+    fn toggle_home_alone(&mut self) {
+        self.home_alone = !self.home_alone;
+        if self.home_alone {
+            self.repeat = Repeat::All;
+            self.shuffle = true;
+            let idle = matches!(&self.audio, Some(a) if a.is_paused()) || self.now_playing.is_none();
+            if idle {
+                self.toggle_pause();
+            }
+        }
+    }
+
+    /// Toggle experimental bark control (mic → play/pause). Opens the mic lazily.
+    fn toggle_bark(&mut self) {
+        self.bark_on = !self.bark_on;
+        if self.bark_on {
+            if self.bark.is_none() {
+                match crate::bark::BarkListener::new() {
+                    Ok(b) => {
+                        self.last_bark_count = b.count();
+                        self.bark = Some(b);
+                    }
+                    Err(e) => {
+                        self.audio_err = Some(format!("bark control: {e}"));
+                        self.bark_on = false;
+                    }
+                }
+            }
+            if let Some(b) = &self.bark {
+                b.set_enabled(true);
+            }
+        } else if let Some(b) = &self.bark {
+            b.set_enabled(false);
+        }
+    }
+
+    /// Each frame: a new bark toggles play/pause.
+    fn poll_bark(&mut self) {
+        if !self.bark_on {
+            return;
+        }
+        let Some(b) = &self.bark else { return };
+        let count = b.count();
+        if count != self.last_bark_count {
+            self.last_bark_count = count;
+            self.toggle_pause();
+        }
+    }
+
     fn lyrics_for(&mut self, path: &Path) -> library::Lyrics {
         if let Some(l) = self.lyrics_cache.get(path) {
             return l.clone();
@@ -1497,6 +1597,36 @@ impl CrescendoApp {
             ui.add_space(6.0);
             if ui.button("‹ Back").clicked() {
                 self.now_playing_view = false;
+            }
+            // Dog Mode helpers: sing the acapella, or keep music going while alone.
+            if self.lib.dog_mode {
+                ui.add_space(8.0);
+                if ui
+                    .selectable_label(
+                        self.karaoke_on && self.karaoke_vocals && !self.karaoke_music,
+                        "🐺 Howl-along",
+                    )
+                    .on_hover_text("Play just the vocals to sing to")
+                    .clicked()
+                {
+                    self.howl_along();
+                }
+                ui.add_space(4.0);
+                if ui
+                    .selectable_label(self.home_alone, "🏠 Home Alone")
+                    .on_hover_text("Loop gentle music on shuffle while you're out")
+                    .clicked()
+                {
+                    self.toggle_home_alone();
+                }
+                ui.add_space(4.0);
+                if ui
+                    .selectable_label(self.bark_on, "🔊 Bark")
+                    .on_hover_text("Experimental: bark into the mic to play/pause (best on headphones)")
+                    .clicked()
+                {
+                    self.toggle_bark();
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
@@ -2286,24 +2416,26 @@ impl CrescendoApp {
         let live_pos = self.audio.as_ref().map(|a| a.position()).unwrap_or(0.0);
         let mut pos = if self.seeking { self.seek_preview } else { live_pos };
 
+        // Paw-sized transport in Dog Mode.
+        let s = if self.lib.dog_mode { 1.5 } else { 1.0 };
         ui.horizontal(|ui| {
             let is_paused = self.audio.as_ref().map(|a| a.is_paused()).unwrap_or(true);
             let playing = self.now_playing.is_some() && !is_paused;
 
-            if toggle_icon_button(ui, Toggle::Shuffle, self.shuffle, 20.0)
+            if toggle_icon_button(ui, Toggle::Shuffle, self.shuffle, 20.0 * s)
                 .on_hover_text("Shuffle")
                 .clicked()
             {
                 self.shuffle = !self.shuffle;
             }
-            if icon_button(ui, Icon::Prev, 22.0).clicked() {
+            if icon_button(ui, Icon::Prev, 22.0 * s).clicked() {
                 self.prev_track();
             }
             let play_icon = if playing { Icon::Pause } else { Icon::Play };
-            if icon_button(ui, play_icon, 26.0).clicked() {
+            if icon_button(ui, play_icon, 26.0 * s).clicked() {
                 self.toggle_pause();
             }
-            if icon_button(ui, Icon::Next, 22.0).clicked() {
+            if icon_button(ui, Icon::Next, 22.0 * s).clicked() {
                 self.next_track(self.xfade());
             }
             let (loop_kind, loop_hint) = match self.repeat {
@@ -2311,7 +2443,7 @@ impl CrescendoApp {
                 Repeat::All => (Toggle::Loop, "Repeat: all"),
                 Repeat::One => (Toggle::LoopOne, "Repeat: one"),
             };
-            if toggle_icon_button(ui, loop_kind, self.repeat != Repeat::Off, 20.0)
+            if toggle_icon_button(ui, loop_kind, self.repeat != Repeat::Off, 20.0 * s)
                 .on_hover_text(loop_hint)
                 .clicked()
             {
@@ -2386,6 +2518,7 @@ impl eframe::App for CrescendoApp {
         self.auto_advance();
         self.poll_separation();
         self.reconcile_karaoke();
+        self.poll_bark();
         self.accrue_stats();
         if let Some(a) = &self.audio {
             a.apply_eq(&self.lib.eq);
@@ -2407,10 +2540,11 @@ impl eframe::App for CrescendoApp {
                     self.lib.queue.clear();
                     self.save();
                 }
+                crate::menu::MenuAction::ToggleDogMode => self.toggle_dog_mode(),
             }
         }
         if let Some(m) = &self.native_menu {
-            m.sync(self.lib.show_queue);
+            m.sync(self.lib.show_queue, self.lib.dog_mode);
         }
 
         // Re-apply the theme when the OS light/dark flips or the user edited it.
@@ -2419,9 +2553,15 @@ impl eframe::App for CrescendoApp {
             .map(|t| t == egui::Theme::Dark)
             .unwrap_or(true);
         let dark = theme::effective_dark(&self.lib.theme, system_dark);
-        if self.theme_dirty || self.last_dark != Some(dark) {
-            theme::apply(&ctx, &self.lib.theme, system_dark);
+        let dog = self.lib.dog_mode;
+        if self.theme_dirty || self.last_dark != Some(dark) || self.last_dog != dog {
+            if dog {
+                theme::apply_dog(&ctx);
+            } else {
+                theme::apply(&ctx, &self.lib.theme, system_dark);
+            }
             self.last_dark = Some(dark);
+            self.last_dog = dog;
             if self.theme_dirty {
                 self.save();
                 self.theme_dirty = false;

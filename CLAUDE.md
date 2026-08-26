@@ -82,7 +82,17 @@ placeholder tracks; recover by re-registering their folder (`~/Documents/Music`)
 - `viz.rs` — `Visualizer` + `VizKind` (AlbumArt/Bars/Vinyl/Orbs/Particles), all painter-drawn.
 - `theme.rs` — runtime palette (thread-local `ACTIVE` `Colors`), `theme::accent()/text()/...`
   accessors, `apply(ctx, &ThemeConfig, system_dark)`, `install_fonts` (Roboto Serif).
-- `menu.rs` — native macOS menu bar via `muda` (cfg(macos)); stub elsewhere.
+- `bark.rs` — **Dog Mode** experimental "bark control": a `cpal` input stream detects a loud
+  transient (bark) above the running-average level and bumps an atomic counter; the app toggles
+  play/pause on each new bark. Off by default (speaker feedback false-triggers it).
+- `menu.rs` — native macOS menu bar via `muda` (cfg(macos)); stub elsewhere. Options → 🐾 Dog Mode.
+
+**Dog Mode** (branch `dog-mode`, persisted `Library.dog_mode`): a dichromatic blue/yellow dog-vision
+theme at 1.35× type (`theme::apply_dog`/`dog_palette`), canine-safe audio (a −14 dB high-shelf @ 5.5 kHz
++ tanh soft-limit, `AudioPlayer::set_dog_safe` → engine `dog_safe`), paw-sized transport (1.5×),
+motion-forward default visualizer, **Howl-along** (karaoke vocals-only), **Home Alone** (loop-all +
+shuffle + keep playing), and experimental **Bark** control. Toggle in the Options menu; the extras live
+in the Now Playing control row.
 
 ## API-version gotchas (these are NOT the usual egui/rodio APIs — verify against vendored source!)
 

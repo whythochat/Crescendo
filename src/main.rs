@@ -3,6 +3,7 @@
 
 mod app;
 mod audio;
+mod bark;
 mod library;
 mod menu;
 mod separate;
